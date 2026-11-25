@@ -250,3 +250,20 @@ def test_forest_and_hill_randomization_respects_3d_terrain_bushes_and_trees(ws_r
             assert z - gz >= 1.0
         else:
             assert abs(z - gz) <= 0.05
+
+    # Park world also randomizes across real 3D park shrub thickets, tree trunks, and picnic tables
+    park_truth = yaml.safe_load(open(os.path.join(
+        ws_root, 'src', 'ugv_main', 'ugv_audio', 'config', 'sim_truth', 'park_survey.yaml')))
+    p_area = [12.0, 48.5, -18.5, 17.5]
+    assert 'park_grid_z' in scenes and 'park_bushes' in scenes and 'park_tree_tops' in scenes
+    pdoc1 = ac.randomize_truth_scenario(park_truth, seed=19, survey_area=p_area, spawn_jitter_m=0.0)
+    pdoc2 = ac.randomize_truth_scenario(park_truth, seed=29, survey_area=p_area, spawn_jitter_m=0.0)
+    assert pdoc1['spawn'] == park_truth['spawn']
+    assert pdoc1['frogs'] != park_truth['frogs'] and pdoc1['frogs'] != pdoc2['frogs']
+    for fr in pdoc1['frogs']:
+        x, y, z = fr['pos']
+        gz = ac.ground_elevation_z('park', x, y)
+        if 'perched' in fr['habitat'] or 'on top of' in fr['habitat']:
+            assert z - gz >= 0.9, f'elevated park frog too low: {fr}'
+        else:
+            assert abs(z - gz) <= 0.02, f'ground park frog off terrain: {fr}'

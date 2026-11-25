@@ -93,7 +93,7 @@ def grade(survey, truth, match_m):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('survey')
-    ap.add_argument('--profile', default='forest', help='world profile (forest | hill) for default truth file')
+    ap.add_argument('--profile', default='forest', help='world profile (forest | hill | park) for default truth file')
     ap.add_argument('--truth', default='')
     ap.add_argument('--match', type=float, default=2.0)
     ap.add_argument('--json', default='')

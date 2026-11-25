@@ -79,6 +79,8 @@ def main():
 
     truth = yaml.safe_load(open(a.truth))
     txt = open(a.base).read()
+    # Strip broken stray dynamic mesh (`Untitled2` falling at z=-1.75e8 in legacy park.world) if present
+    txt = re.sub(r'\s*<model name=["\']Untitled2["\']>.*?</model>', '', txt, flags=re.S)
     if a.physics_step > 0:
         txt = set_physics_step(txt, a.physics_step)
 

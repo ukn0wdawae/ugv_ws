@@ -1,0 +1,40 @@
+# SIMULATION GROUND TRUTH ("answer key") for the park Coqui survey.
+#
+# Read ONLY by:
+#   - ugv_audio/coqui_sound_emitter (mode: survey)                -> synthesise calls at these positions
+#   - ugv_gazebo/scripts/coqui/make_forest_coqui_survey_world.py  -> place the frog models in park_coqui_survey.world
+#   - ugv_coqui_behavior/eval_survey.py                           -> grade a finished survey
+# The robot side (mic_array_localizer, coqui_survey_node, Nav2) never reads this file and never
+# receives any of it over ROS.
+#
+# pos = frog model origin in the Gazebo world (= map/odom frame in sim). Call is emitted 5 cm above it.
+# z values are queried directly from terreno_parque.dae / camino_parque.dae / 3D park model meshes.
+world: park_coqui_survey
+spawn: [47.0, 1.0, 3.07, 3.05]   # east park walkway entrance, facing west along the main park path
+frogs:
+  - id: coqui_01
+    pos: [40.2, -4.5, 2.989]
+    habitat: open park lawn south of main walkway
+    attenuation: 1.0
+  - id: coqui_02
+    pos: [35.2, -1.35, 2.989]
+    habitat: behind a wooden park bench (bench between frog and start)
+    attenuation: 0.90
+  - id: coqui_03
+    pos: [44.3, -8.85, 2.990]
+    habitat: inside a dense park bush thicket (not traversable)
+    attenuation: 0.78
+  - id: coqui_04
+    pos: [36.759, -7.481, 4.086]
+    yaw: -1.571
+    habitat: on top of wooden park picnic table (1.1 m high)
+    attenuation: 0.94
+  - id: coqui_05
+    pos: [39.323, 10.347, 4.438]
+    yaw: 0.0
+    habitat: perched 1.5 m up a park tree trunk
+    attenuation: 0.94
+  - id: coqui_06
+    pos: [18.5, 6.2, 2.989]
+    habitat: open west park lawn (~29 m from start, out of earshot at start)
+    attenuation: 1.0

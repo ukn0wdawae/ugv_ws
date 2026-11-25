@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Extract compact 3D terrain elevation grids and real vegetation/tree/bush candidate catalogs
-from `forest_coqui_survey.world` and `hill_coqui_survey.world` into `ugv_audio/config/sim_truth/world_scenes.npz`.
+from `forest_coqui_survey.world`, `hill_coqui_survey.world`, and `park_coqui_survey.world`
+into `ugv_audio/config/sim_truth/world_scenes.npz`.
 
 Why this exists:
   In `forest_coqui_survey.world`, the pine and bush `.obj` meshes (`pine_1..6`) have 10-37 m vertex
@@ -587,10 +588,347 @@ def extract_hill(world_path, model_roots, cache):
     }
 
 
+def rasterize_max_z_hits(tris_xyz, xs, ys):
+    """Like `rasterize_max_z`, but keeps `-np.inf` outside actual triangle hits (no nearest-neighbor fill)."""
+    dx = float(xs[1] - xs[0])
+    dy = float(ys[1] - ys[0])
+    x0_g, y0_g = float(xs[0]), float(ys[0])
+    nx, ny = len(xs), len(ys)
+    grid = np.full((ny, nx), -np.inf, dtype=np.float64)
+    if len(tris_xyz) == 0:
+        return grid
+
+    ax, ay, az = tris_xyz[:, 0, 0], tris_xyz[:, 0, 1], tris_xyz[:, 0, 2]
+    bx, by, bz = tris_xyz[:, 1, 0], tris_xyz[:, 1, 1], tris_xyz[:, 1, 2]
+    cx, cy, cz = tris_xyz[:, 2, 0], tris_xyz[:, 2, 1], tris_xyz[:, 2, 2]
+
+    tmin_x = np.minimum(np.minimum(ax, bx), cx)
+    tmax_x = np.maximum(np.maximum(ax, bx), cx)
+    tmin_y = np.minimum(np.minimum(ay, by), cy)
+    tmax_y = np.maximum(np.maximum(ay, by), cy)
+
+    ix0 = np.maximum(0, np.floor((tmin_x - x0_g) / dx - 1e-6).astype(np.int64))
+    ix1 = np.minimum(nx - 1, np.ceil((tmax_x - x0_g) / dx + 1e-6).astype(np.int64))
+    iy0 = np.maximum(0, np.floor((tmin_y - y0_g) / dy - 1e-6).astype(np.int64))
+    iy1 = np.minimum(ny - 1, np.ceil((tmax_y - y0_g) / dy + 1e-6).astype(np.int64))
+
+    valid = np.where((ix0 <= ix1) & (iy0 <= iy1))[0]
+    for i in valid:
+        det = (by[i] - cy[i]) * (ax[i] - cx[i]) + (cx[i] - bx[i]) * (ay[i] - cy[i])
+        if abs(det) < 1e-12:
+            continue
+        sub_x = xs[ix0[i]:ix1[i] + 1]
+        sub_y = ys[iy0[i]:iy1[i] + 1]
+        gx, gy = np.meshgrid(sub_x, sub_y)
+        u = ((by[i] - cy[i]) * (gx - cx[i]) + (cx[i] - bx[i]) * (gy - cy[i])) / det
+        v = ((cy[i] - ay[i]) * (gx - cx[i]) + (ax[i] - cx[i]) * (gy - cy[i])) / det
+        w = 1.0 - u - v
+        inside = (u >= -1e-5) & (v >= -1e-5) & (w >= -1e-5)
+        if np.any(inside):
+            tz = u * az[i] + v * bz[i] + w * cz[i]
+            cur = grid[iy0[i]:iy1[i] + 1, ix0[i]:ix1[i] + 1]
+            cur[inside] = np.maximum(cur[inside], tz[inside])
+    return grid
+
+
+def extract_park(world_path, model_roots, cache):
+    world, state_m, state_l = parse_world_state(world_path)
+
+    # 1. Exact terrain height grid (`parque` + `camino_parque` collision meshes)
+    t_tris = []
+    for mn in ('parque', 'camino_parque'):
+        m = world.find(f"model[@name='{mn}']")
+        if m is None:
+            continue
+        Tm = state_m.get(mn, pose_to_mat(m.findtext('pose')))
+        l = m.find('link')
+        Tl = state_l.get((mn, l.attrib['name']), Tm @ pose_to_mat(l.findtext('pose')))
+        col = l.find('collision')
+        uri = col.findtext('geometry/mesh/uri')
+        v, f = load_mesh(uri, model_roots, cache)
+        vw = transform_mesh(v, Tl, col)
+        t_tris.append(vw[f])
+
+    xs = np.arange(-49.5, 49.0 + 1e-6, 0.50)
+    ys = np.arange(-26.0, 23.0 + 1e-6, 0.50)
+    elev = rasterize_max_z(np.vstack(t_tris), xs, ys)
+    gz = lambda x, y: interp_grid(elev, xs[0], ys[0], 0.50, 0.50, x, y)  # noqa: E731
+
+    # Extract across the safe interior of the park terrain mesh (`[-48.5, 48.5] x [-25.0, 22.0]`);
+    # `_randomize_with_scene` filters candidates to the active `survey_area` bounds at launch.
+    xmin, xmax, ymin, ymax = -48.5, 48.5, -25.0, 22.0
+
+    tree8_models = []
+    arbol4_models = []
+    table_models = []
+    bench_models = []
+    pole_obs = []       # (cx, cy, r, obs_type)
+
+    for m in world.findall('model'):
+        mn = m.attrib.get('name', '')
+        if mn in ('parque', 'camino_parque', 'Untitled2'):
+            continue
+        Tm = state_m.get(mn, pose_to_mat(m.findtext('pose')))
+        by_uri = []
+        for l in m.findall('link'):
+            ln = l.attrib.get('name', '')
+            Tl = state_l.get((mn, ln), Tm @ pose_to_mat(l.findtext('pose')))
+            for vel in l.findall('visual'):
+                uri = vel.findtext('geometry/mesh/uri') or ''
+                if not uri:
+                    continue
+                verts, faces = load_mesh(uri, model_roots, cache)
+                vw = transform_mesh(verts, Tl, vel)
+                by_uri.append((uri, vw, faces))
+
+        for uri, vw, faces in by_uri:
+            if 'bark8.obj' in uri:
+                tree8_models.append((mn, vw))
+            elif 'street_lamp.dae' in uri:
+                sl = vw[(vw[:, 2] >= 3.02) & (vw[:, 2] <= 5.2)]
+                if len(sl) >= 3:
+                    cx, cy = float(np.median(sl[:, 0])), float(np.median(sl[:, 1]))
+                    r = max(float(np.percentile(np.hypot(sl[:, 0] - cx, sl[:, 1] - cy), 85)), 0.20)
+                    pole_obs.append((cx, cy, r, 2.0))
+            elif 'trash_bin.dae' in uri:
+                sl = vw[(vw[:, 2] >= 3.02) & (vw[:, 2] <= 4.15)]
+                if len(sl) >= 5:
+                    cx, cy = float(np.median(sl[:, 0])), float(np.median(sl[:, 1]))
+                    r = max(float(np.percentile(np.hypot(sl[:, 0] - cx, sl[:, 1] - cy), 88)), 0.35)
+                    pole_obs.append((cx, cy, r, 0.0))
+            elif 'garden_table.dae' in uri:
+                table_models.append((mn, vw, faces))
+            elif 'Bench_1.dae' in uri:
+                bench_models.append((mn, vw, faces))
+
+        tronco = [(vw, fc) for uri, vw, fc in by_uri if 'tronco4.dae' in uri]
+        copa = [(vw, fc) for uri, vw, fc in by_uri if 'copa4.dae' in uri]
+        if tronco:
+            arbol4_models.append((mn, tronco[0], copa[0] if copa else None))
+
+    # 2. Upright `tree_8` trunks
+    trunks = []  # (cx, cy, r_bark, tid, vw)
+    for tid, (mn, vw) in enumerate(tree8_models):
+        sl = vw[(vw[:, 2] >= 3.10) & (vw[:, 2] <= 5.10)]
+        if len(sl) < 5:
+            continue
+        cx, cy = float(np.median(sl[:, 0])), float(np.median(sl[:, 1]))
+        if not (xmin - 2.0 <= cx <= xmax + 2.0 and ymin - 2.0 <= cy <= ymax + 2.0):
+            continue
+        r_bark = max(float(np.percentile(np.hypot(sl[:, 0] - cx, sl[:, 1] - cy), 88)), 0.22)
+        trunks.append((cx, cy, r_bark, tid, vw))
+
+    # 3. Rasterize sprawling `arbolpartes4` thickets, wooden benches, and picnic tables for exact obstacle discs
+    thicket_obs = []   # (x, y, r)
+    furn_obs = []      # (x, y, r)
+    arbol_rasters = []
+    table_rasters = []
+
+    for aid, (_mn, (tvw, tfc), copa_pair) in enumerate(arbol4_models):
+        above = tvw[tvw[:, 2] >= 3.01]
+        if len(above) < 10:
+            continue
+        txs = np.arange(float(above[:, 0].min()), float(above[:, 0].max()) + 1e-6, 0.35)
+        tys = np.arange(float(above[:, 1].min()), float(above[:, 1].max()) + 1e-6, 0.35)
+        if len(txs) < 2 or len(tys) < 2:
+            continue
+        ttop = rasterize_max_z_hits(tvw[tfc], txs, tys)
+        # Include dense 3D branch vertices (`near_v`) so steep vertical bark tubes are never missed
+        for iy, py in enumerate(tys):
+            for ix, px in enumerate(txs):
+                near_v = above[np.hypot(above[:, 0] - px, above[:, 1] - py) <= 0.35]
+                if len(near_v) > 0:
+                    v_top = float(near_v[:, 2].max())
+                    ttop[iy, ix] = max(float(ttop[iy, ix]), v_top) if np.isfinite(ttop[iy, ix]) else v_top
+                if not np.isfinite(ttop[iy, ix]):
+                    continue
+                g_z = gz(px, py)
+                if ttop[iy, ix] >= g_z + 0.12:
+                    if all(math.hypot(px - ox, py - oy) >= 0.55 for ox, oy, _ in thicket_obs):
+                        thicket_obs.append((px, py, 0.50))
+        arbol_rasters.append((aid, txs, tys, ttop, copa_pair))
+
+    for mid, (_mn, vw, fc) in enumerate(table_models):
+        txs = np.arange(float(vw[:, 0].min()), float(vw[:, 0].max()) + 1e-6, 0.30)
+        tys = np.arange(float(vw[:, 1].min()), float(vw[:, 1].max()) + 1e-6, 0.30)
+        if len(txs) < 2 or len(tys) < 2:
+            continue
+        ttop = rasterize_max_z_hits(vw[fc], txs, tys)
+        table_rasters.append((mid, txs, tys, ttop))
+        for iy, py in enumerate(tys):
+            for ix, px in enumerate(txs):
+                if np.isfinite(ttop[iy, ix]) and ttop[iy, ix] >= gz(px, py) + 0.12:
+                    if all(math.hypot(px - ox, py - oy) >= 0.55 for ox, oy, _ in furn_obs):
+                        furn_obs.append((px, py, 0.52))
+
+    bench_centers = []
+    for _mn, vw, fc in bench_models:
+        bxs = np.arange(float(vw[:, 0].min()), float(vw[:, 0].max()) + 1e-6, 0.30)
+        bys = np.arange(float(vw[:, 1].min()), float(vw[:, 1].max()) + 1e-6, 0.30)
+        if len(bxs) < 2 or len(bys) < 2:
+            continue
+        btop = rasterize_max_z_hits(vw[fc], bxs, bys)
+        hit_pts = []
+        for iy, py in enumerate(bys):
+            for ix, px in enumerate(bxs):
+                if np.isfinite(btop[iy, ix]) and btop[iy, ix] >= gz(px, py) + 0.10:
+                    hit_pts.append((px, py))
+                    if all(math.hypot(px - ox, py - oy) >= 0.50 for ox, oy, _ in furn_obs):
+                        furn_obs.append((px, py, 0.48))
+        if hit_pts:
+            arr = np.asarray(hit_pts)
+            bench_centers.append((float(np.median(arr[:, 0])), float(np.median(arr[:, 1]))))
+
+    def is_clear_ground(px, py, pad=0.45):
+        if not (xmin <= px <= xmax and ymin <= py <= ymax):
+            return False
+        if any(math.hypot(px - tcx, py - tcy) < tr + pad for tcx, tcy, tr, _, _ in trunks):
+            return False
+        if any(math.hypot(px - pcx, py - pcy) < pr + pad for pcx, pcy, pr, _ in pole_obs):
+            return False
+        if any(math.hypot(px - ox, py - oy) < r + pad * 0.7 for ox, oy, r in thicket_obs):
+            return False
+        if any(math.hypot(px - ox, py - oy) < r + pad * 0.7 for ox, oy, r in furn_obs):
+            return False
+        return True
+
+    bush_cands = []        # [x, y, z, bush_group_id]
+    tree_top_cands = []    # [x, y, z, yaw, group_id, subtype_code (0=fallen_park_trunk, 1=picnic_table_top)]
+    tree_perch_cands = []  # [x, y, z, yaw, tree_group_id]
+    grass_cands = []       # [x, y, z]
+
+    # 4. Shrub-thicket interiors, fallen trunk tops, and shaded canopy lawn (`arbolpartes4`)
+    for aid, txs, tys, ttop, copa_pair in arbol_rasters:
+        valid_xy = np.argwhere(np.isfinite(ttop))
+        if len(valid_xy) == 0:
+            continue
+        bcx = float(np.mean(txs[valid_xy[:, 1]]))
+        bcy = float(np.mean(tys[valid_xy[:, 0]]))
+        for iy, py in enumerate(tys):
+            if not (ymin <= py <= ymax):
+                continue
+            for ix, px in enumerate(txs):
+                if not (xmin <= px <= xmax) or not np.isfinite(ttop[iy, ix]):
+                    continue
+                g_z = gz(px, py)
+                dh = float(ttop[iy, ix]) - g_z
+                if any(math.hypot(px - tcx, py - tcy) < tr + 0.55 for tcx, tcy, tr, _, _ in trunks):
+                    continue
+                # 1) Inside sprawling woody bush/shrub thicket (untraversable LiDAR-marked obstacle)
+                if 0.35 <= dh <= 1.35:
+                    bush_cands.append([round(px, 3), round(py, 3), round(g_z, 3), float(100 + aid)])
+                # 2) Elevated on top of sprawling park trunk crest (clear 2.2 m camera vantage required)
+                if 0.98 <= dh <= 1.48:
+                    for k in range(8):
+                        ang = 2.0 * math.pi * k / 8.0
+                        vx, vy = px + 2.2 * math.cos(ang), py + 2.2 * math.sin(ang)
+                        if is_clear_ground(vx, vy, pad=0.40):
+                            tree_top_cands.append([round(px, 3), round(py, 3), round(float(ttop[iy, ix]) + 0.01, 3),
+                                                   round(ang, 3), float(100 + aid), 0.0])
+                            break
+
+        # Shaded lawn spots beneath overhanging `copa4.dae` canopy (clear of ground obstacles)
+        if copa_pair is not None:
+            cvw, cfc = copa_pair
+            cxs = np.arange(float(cvw[:, 0].min()), float(cvw[:, 0].max()) + 1e-6, 0.50)
+            cys = np.arange(float(cvw[:, 1].min()), float(cvw[:, 1].max()) + 1e-6, 0.50)
+            if len(cxs) >= 2 and len(cys) >= 2:
+                ctop = rasterize_max_z_hits(cvw[cfc], cxs, cys)
+                for iy, py in enumerate(cys):
+                    for ix, px in enumerate(cxs):
+                        if np.isfinite(ctop[iy, ix]) and is_clear_ground(px, py, pad=0.55):
+                            grass_cands.append([round(px, 3), round(py, 3), round(gz(px, py), 3)])
+        _ = (bcx, bcy)
+
+    # Also add sheltered lawn spots tucked behind wooden park benches (clear of bench collision)
+    for bcx, bcy in bench_centers:
+        away = math.atan2(bcy - 1.0, bcx - 47.0)
+        for da in (-0.35, 0.0, 0.35):
+            ang = away + da
+            for dist in (0.95, 1.25):
+                px, py = bcx + dist * math.cos(ang), bcy + dist * math.sin(ang)
+                if is_clear_ground(px, py, pad=0.50):
+                    grass_cands.append([round(px, 3), round(py, 3), round(gz(px, py), 3)])
+
+    # 5. Elevated wooden picnic table rim spots (`subtype = 1.0`, `dh ~ 1.11 m` above ground)
+    for mid, txs, tys, ttop in table_rasters:
+        ny, nx = ttop.shape
+        for iy, py in enumerate(tys):
+            if not (ymin <= py <= ymax):
+                continue
+            for ix, px in enumerate(txs):
+                if not (xmin <= px <= xmax) or not np.isfinite(ttop[iy, ix]):
+                    continue
+                g_z = gz(px, py)
+                dh = float(ttop[iy, ix]) - g_z
+                if dh < 0.98:  # upper tabletop only (skip lower bench planks at ~0.50 m)
+                    continue
+                # Require tabletop perimeter cell so upward camera ray from 2.2 m standoff isn't clipped by table edge
+                is_edge = (ix == 0 or ix == nx - 1 or iy == 0 or iy == ny - 1 or any(
+                    not np.isfinite(ttop[iy + dy, ix + dx]) or (ttop[iy + dy, ix + dx] - g_z) < 0.90
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                ))
+                if not is_edge:
+                    continue
+                tcx, tcy = float(np.mean(txs)), float(np.mean(tys))
+                out_ang = math.atan2(py - tcy, px - tcx)
+                for da in (0.0, -0.35, 0.35):
+                    ang = out_ang + da
+                    vx, vy = px + 2.2 * math.cos(ang), py + 2.2 * math.sin(ang)
+                    if is_clear_ground(vx, vy, pad=0.45):
+                        tree_top_cands.append([round(px, 3), round(py, 3), round(float(ttop[iy, ix]) + 0.01, 3),
+                                               round(ang, 3), float(200 + mid), 1.0])
+                        break
+
+    # 6. Upright `tree_8` bark perches at 1.45..2.15 m above ground, facing clear 2.2 m camera vantages
+    for tcx, tcy, _tr, tid, vw in trunks:
+        if not (xmin <= tcx <= xmax and ymin <= tcy <= ymax):
+            continue
+        base_gz = gz(tcx, tcy)
+        for dh in (1.45, 1.85, 2.15):
+            target_z = base_gz + dh
+            sl = vw[(vw[:, 2] >= target_z - 0.28) & (vw[:, 2] <= target_z + 0.28)]
+            if len(sl) < 4:
+                continue
+            scx, scy = float(np.median(sl[:, 0])), float(np.median(sl[:, 1]))
+            sr = max(float(np.percentile(np.hypot(sl[:, 0] - scx, sl[:, 1] - scy), 90)), 0.18)
+            for k in range(8):
+                ang = 2.0 * math.pi * k / 8.0
+                vx, vy = scx + 2.2 * math.cos(ang), scy + 2.2 * math.sin(ang)
+                if not is_clear_ground(vx, vy, pad=0.45):
+                    continue
+                fx = scx + (sr + 0.035) * math.cos(ang)
+                fy = scy + (sr + 0.035) * math.sin(ang)
+                if xmin <= fx <= xmax and ymin <= fy <= ymax:
+                    tree_perch_cands.append([round(fx, 3), round(fy, 3), round(target_z, 3),
+                                             round(ang, 3), float(tid)])
+
+    obs_list = [[round(tcx, 3), round(tcy, 3), round(tr, 3), 0.0] for tcx, tcy, tr, _, _ in trunks]
+    obs_list += [[round(pcx, 3), round(pcy, 3), round(pr, 3), otype] for pcx, pcy, pr, otype in pole_obs]
+    obs_list += [[round(ox, 3), round(oy, 3), round(r, 3), 1.0] for ox, oy, r in thicket_obs]
+    obs_list += [[round(ox, 3), round(oy, 3), round(r, 3), 2.0] for ox, oy, r in furn_obs]
+
+    return {
+        'park_grid_z': elev,
+        'park_grid_meta': np.array([xs[0], ys[0], 0.50, 0.50], dtype=np.float64),
+        'park_bushes': np.asarray(bush_cands, dtype=np.float64),
+        'park_tree_tops': np.asarray(tree_top_cands, dtype=np.float64),
+        'park_tree_perches': np.asarray(tree_perch_cands, dtype=np.float64),
+        'park_grass': np.asarray(grass_cands, dtype=np.float64),
+        'park_obstacles': np.asarray(obs_list, dtype=np.float64),
+    }
+
+
+def _default_park_world():
+    survey_w = os.path.join(UGV_GAZEBO, 'worlds', 'park_coqui_survey.world')
+    return survey_w if os.path.isfile(survey_w) else os.path.join(UGV_GAZEBO, 'worlds', 'legacy_code', 'park.world')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--forest-world', default=os.path.join(UGV_GAZEBO, 'worlds', 'forest_coqui_survey.world'))
     ap.add_argument('--hill-world', default=os.path.join(UGV_GAZEBO, 'worlds', 'hill_coqui_survey.world'))
+    ap.add_argument('--park-world', default=_default_park_world())
     ap.add_argument('--model-root', action='append', default=[], help='additional Gazebo model root directory')
     ap.add_argument('--out', default=DEFAULT_OUT)
     a = ap.parse_args()
@@ -600,6 +938,7 @@ def main():
     data = {}
     data.update(extract_forest(a.forest_world, roots, cache))
     data.update(extract_hill(a.hill_world, roots, cache))
+    data.update(extract_park(a.park_world, roots, cache))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     np.savez_compressed(a.out, **data)
     sz_kb = os.path.getsize(a.out) / 1024.0
