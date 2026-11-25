@@ -220,7 +220,11 @@ def compute_traversability(h, p: TraversabilityParams):
     gx, gy = robust_gradient(h, p.resolution, p.plane_radius)
     step = step_heights(h, p.resolution, p.step_radius, gx, gy, trim=p.step_outlier_trim)
 
-    known = np.isfinite(h) & (np.isfinite(step) | ok)
+    step_lethal = np.nan_to_num(step) >= p.step_critical
+    # Require a valid plane fit (`ok`) before treating a cell as known safe ground; otherwise sparse
+    # outer lidar rings (`ok=False`, `slope=NaN`, `step < step_critical`) default `s_n` to 0.0 and
+    # paint a fake cost=0 green fringe along the frontier of steep cliffs.
+    known = np.isfinite(h) & (ok | step_lethal)
     s_n = np.where(np.isfinite(slope), _norm(slope, p.slope_safe_deg, p.slope_critical_deg), 0.0)
     t_n = np.where(np.isfinite(step), _norm(step, p.step_safe, p.step_critical), 0.0)
     r_n = np.where(np.isfinite(rough), _norm(rough, p.roughness_safe, p.roughness_critical), 0.0)
@@ -228,7 +232,7 @@ def compute_traversability(h, p: TraversabilityParams):
     danger = np.maximum.reduce([w.get('slope', 1.0) * s_n, w.get('step', 1.0) * t_n,
                                 w.get('roughness', 1.0) * r_n])
     lethal = ((np.nan_to_num(slope) >= p.slope_critical_deg) |
-              (np.nan_to_num(step) >= p.step_critical) |
+              step_lethal |
               (np.nan_to_num(rough) >= p.roughness_critical))
     cost = np.round(99.0 * np.clip(danger, 0, 1)).astype(np.int16)
     cost[lethal] = 100
@@ -239,7 +243,7 @@ def compute_traversability(h, p: TraversabilityParams):
     # recovery can steer around real physical obstacles without mistaking the hillside for a wall.
     wall_deg = max(50.0, 2.0 * p.slope_critical_deg)
     obs_danger = np.maximum(w.get('step', 1.0) * t_n, w.get('roughness', 1.0) * r_n)
-    obs_lethal = ((np.nan_to_num(step) >= p.step_critical) |
+    obs_lethal = (step_lethal |
                   (np.nan_to_num(rough) >= p.roughness_critical) |
                   (np.nan_to_num(slope) >= wall_deg))
     obstacle_cost = np.round(99.0 * np.clip(obs_danger, 0, 1)).astype(np.int16)
@@ -250,7 +254,7 @@ def compute_traversability(h, p: TraversabilityParams):
     # Nav2's global planner strongly prefers low-slope flat trails without locking in lethal cells.
     terr_danger = np.maximum(w.get('slope', 1.0) * s_n, w.get('roughness', 1.0) * r_n)
     terrain_cost = np.round(90.0 * np.clip(terr_danger, 0, 1)).astype(np.int16)
-    terrain_cost[~known] = -1
+    terrain_cost[~(np.isfinite(h) & ok)] = -1
 
     return {
         'slope_deg': slope, 'step': step, 'roughness': rough,

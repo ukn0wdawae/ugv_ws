@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<sdf version="1.6">
+  <model name="hill_terrain_traversable">
+    <static>true</static>
+    <link name="hill_link">
+      <pose>0 0 5 0 0 0</pose>
+      <collision name="collision">
+        <geometry>
+          <mesh>
+            <uri>model://hill_terrain_traversable/meshes/hill_traversable.dae</uri>
+            <scale>50 25 30</scale>
+          </mesh>
+        </geometry>
+      </collision>
+      <visual name="visual">
+        <geometry>
+          <mesh>
+            <uri>model://hill_terrain_traversable/meshes/hill_traversable.dae</uri>
+            <scale>50 25 30</scale>
+          </mesh>
+        </geometry>
+        <material>
+          <script>
+            <uri>model://hill/materials/scripts</uri>
+            <uri>model://hill/materials/textures</uri>
+            <name>vrc/hill</name>
+          </script>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

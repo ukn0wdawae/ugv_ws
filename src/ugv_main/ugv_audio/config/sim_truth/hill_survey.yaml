@@ -13,11 +13,11 @@ world: hill_coqui_survey
 spawn: [43.0, -13.0, 2.45, -3.0]   # lower east trailhead, facing west along the lower switchback road
 frogs:
   - id: coqui_01
-    pos: [30.0, -13.9, 2.578]
+    pos: [30.0, -13.9, 2.603]
     habitat: open lower trail (~13 m west of start)
     attenuation: 1.0
   - id: coqui_02
-    pos: [16.1, -11.5, 2.702]
+    pos: [16.1, -11.5, 2.706]
     habitat: inside tall dry grass beside lower trail
     attenuation: 0.85
   - id: coqui_03
@@ -25,14 +25,14 @@ frogs:
     habitat: perched 1.5 m up a dry tree trunk beside lower trail
     attenuation: 0.94
   - id: coqui_04
-    pos: [-36.34, -9.62, 7.150]
+    pos: [-36.34, -9.62, 7.612]
     habitat: inside a dry bush on the steep west switchback climb
     attenuation: 0.78
   - id: coqui_05
-    pos: [6.0, 12.7, 12.937]
+    pos: [6.0, 12.7, 12.979]
     habitat: open upper ridge trail (~10.5 m above start)
     attenuation: 1.0
   - id: coqui_06
-    pos: [36.0, 12.6, 12.855]
+    pos: [36.0, 12.6, 12.942]
     habitat: far east upper ridge plateau (directly above start, +10.5 m higher)
     attenuation: 1.0

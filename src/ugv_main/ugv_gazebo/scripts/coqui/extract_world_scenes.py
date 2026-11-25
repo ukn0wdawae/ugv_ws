@@ -501,7 +501,7 @@ def extract_hill(world_path, model_roots, cache):
     t_tris = []
     for hm in world.findall('model'):
         mn = hm.attrib.get('name', '')
-        if mn not in ('hill', 'hill_ground'):
+        if mn not in ('hill', 'path', 'hill_ground'):
             continue
         Tm = state_m.get(mn, pose_to_mat(hm.findtext('pose')))
         for hl in hm.findall('link'):
@@ -527,7 +527,7 @@ def extract_hill(world_path, model_roots, cache):
 
     for hm in world.findall('model'):
         mn = hm.attrib.get('name', '')
-        if mn in ('hill', 'hill_ground'):
+        if mn in ('hill', 'path', 'hill_ground'):
             continue
         Tm = state_m.get(mn, pose_to_mat(hm.findtext('pose')))
         for hl in hm.findall('link'):
