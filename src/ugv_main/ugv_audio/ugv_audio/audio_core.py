@@ -387,11 +387,13 @@ def _scene_prefix(world_name: str) -> str:
         return 'forest'
     if 'hill' in w:
         return 'hill'
+    if 'park' in w:
+        return 'park'
     return ''
 
 
 def ground_elevation_z(world_name: str, x: float, y: float, fallback_z: float = 0.0) -> float:
-    """Return exact bilinearly interpolated terrain mesh elevation `z(x, y)` for `forest` or `hill`."""
+    """Return exact bilinearly interpolated terrain mesh elevation `z(x, y)` for `forest`, `hill`, or `park`."""
     scenes = load_world_scenes()
     pref = _scene_prefix(world_name)
     if not pref or f'{pref}_grid_z' not in scenes:
@@ -446,7 +448,7 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
     #   - 2 elevated tree frogs (at least 1 literally on top of a tree crown/trunk + 1 perched up a pine trunk)
     #   - 1 frog inside tall grass
     #   - 1 frog on open forest floor / behind a pine trunk
-    if pref == 'forest':
+    if pref in ('forest', 'park'):
         base_roles = ['bush', 'bush', 'tree_top', 'tree_perch', 'grass', 'open_or_behind']
         if rng.random() < 0.35 and len(tree_tops) >= 2:
             base_roles[3] = 'tree_top'
@@ -470,7 +472,7 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
 
         if role == 'tree_top' and len(tree_tops) > 0:
             perm = rng.permutation(len(tree_tops))
-            # Balance crown-top (subtype 0) and fallen-trunk-top (subtype 1) across seeds
+            # Balance crown/trunk-top (subtype 0) and fallen-trunk/table-top (subtype 1) across seeds
             prefer_sub = 0.0 if rng.random() < 0.65 else 1.0
             ordered = sorted(perm.tolist(), key=lambda i: 0 if tree_tops[i, 5] == prefer_sub else 1)
             for idx in ordered:
@@ -481,9 +483,13 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                     continue
                 used_groups.add(int(grp))
                 g_z = ground_elevation_z(world_name, cx, cy, cz - 1.6)
-                dh = max(1.0, cz - g_z)
-                hab = (f'on top of young pine tree crown ({dh:.1f} m high)'
-                       if subtype < 0.5 else f'on top of fallen pine tree trunk ({dh:.1f} m high)')
+                dh = max(0.9, cz - g_z)
+                if pref == 'park':
+                    hab = (f'on top of fallen park tree trunk ({dh:.1f} m high)'
+                           if subtype < 0.5 else f'on top of wooden park picnic table ({dh:.1f} m high)')
+                else:
+                    hab = (f'on top of young pine tree crown ({dh:.1f} m high)'
+                           if subtype < 0.5 else f'on top of fallen pine tree trunk ({dh:.1f} m high)')
                 chosen = {
                     'pos': [round(cx, 3), round(cy, 3), round(cz, 3)],
                     'yaw': round(cyaw, 3),
@@ -508,7 +514,8 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                 jz = ground_elevation_z(world_name, jx, jy, _bz)
                 chosen = {
                     'pos': [round(jx, 3), round(jy, 3), round(jz, 3)],
-                    'habitat': 'inside a dense bush (not traversable)',
+                    'habitat': ('inside a dense park bush thicket (not traversable)'
+                                if pref == 'park' else 'inside a dense bush (not traversable)'),
                     'attenuation': round(float(rng.uniform(0.75, 0.83)), 3),
                 }
                 break
@@ -528,7 +535,8 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                 chosen = {
                     'pos': [round(tx, 3), round(ty, 3), round(eff_z, 3)],
                     'yaw': round(tyaw, 3),
-                    'habitat': f'perched {dh:.1f} m up a pine tree trunk',
+                    'habitat': (f'perched {dh:.1f} m up a park tree trunk'
+                                if pref == 'park' else f'perched {dh:.1f} m up a pine tree trunk'),
                     'attenuation': round(float(rng.uniform(0.91, 0.97)), 3),
                 }
                 break
@@ -546,7 +554,8 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                 jz = ground_elevation_z(world_name, jx, jy, _gz)
                 chosen = {
                     'pos': [round(jx, 3), round(jy, 3), round(jz, 3)],
-                    'habitat': 'inside a tall-grass patch',
+                    'habitat': ('shaded lawn under park tree canopy'
+                                if pref == 'park' else 'inside a tall-grass patch'),
                     'attenuation': round(float(rng.uniform(0.83, 0.89)), 3),
                 }
                 break
@@ -558,7 +567,7 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                 tperm = rng.permutation(len(trunks_only))
                 for idx in tperm:
                     tcx, tcy, tr, _ = (float(v) for v in trunks_only[idx])
-                    # Place on the side opposite to robot spawn ("behind a pine trunk")
+                    # Place on the side opposite to robot spawn ("behind a tree trunk")
                     away = math.atan2(tcy - spawn_xy[1], tcx - spawn_xy[0]) if spawn_xy is not None else 0.0
                     ang = away + float(rng.uniform(-0.45, 0.45))
                     dist = tr + float(rng.uniform(0.55, 0.95))
@@ -571,7 +580,7 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                     pz = ground_elevation_z(world_name, px, py, 2.8)
                     chosen = {
                         'pos': [round(px, 3), round(py, 3), round(pz, 3)],
-                        'habitat': 'behind a pine tree trunk',
+                        'habitat': 'behind a park tree trunk' if pref == 'park' else 'behind a pine tree trunk',
                         'attenuation': round(float(rng.uniform(0.87, 0.93)), 3),
                     }
                     break
@@ -588,7 +597,8 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                     pz = ground_elevation_z(world_name, px, py, 2.8)
                     chosen = {
                         'pos': [round(px, 3), round(py, 3), round(pz, 3)],
-                        'habitat': 'open forest glade' if pref == 'forest' else 'open hillside trail',
+                        'habitat': ('open park lawn' if pref == 'park'
+                                    else ('open forest glade' if pref == 'forest' else 'open hillside trail')),
                         'attenuation': round(float(rng.uniform(0.95, 1.00)), 3),
                     }
                     break
@@ -639,6 +649,8 @@ def randomize_truth_scenario(truth_doc: dict, seed: int, survey_area=None,
         survey_area = [18.0, 50.0, -15.0, 15.0]
     elif survey_area is None and pref == 'hill':
         survey_area = [-39.0, 48.0, -16.5, 16.5]
+    elif survey_area is None and pref == 'park':
+        survey_area = [12.0, 48.5, -18.5, 17.5]
 
     bounds = None
     if survey_area is not None and len(survey_area) == 4:

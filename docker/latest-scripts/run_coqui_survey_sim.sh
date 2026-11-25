@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Terminal 1 of the Coqui survey: the SIMULATED WORLD (forest or hill + 6 coqui frogs + realistic audio),
+# Terminal 1 of the Coqui survey: the SIMULATED WORLD (forest, hill, or park + 6 coqui frogs + realistic audio),
 # with the Gazebo window opening behind the robot and following it.
 # Run inside the container (./docker/shell.sh).
 #
 #   ./docker/latest-scripts/run_coqui_survey_sim.sh                      # forest, fresh random frog locations each run
 #   ./docker/latest-scripts/run_coqui_survey_sim.sh profile:=hill        # hill switchback world (fresh random frogs)
+#   ./docker/latest-scripts/run_coqui_survey_sim.sh profile:=park        # park obstacle world (fresh random frogs)
 #   ./docker/latest-scripts/run_coqui_survey_sim.sh follow:=false        # Gazebo GUI, free camera
 #   ./docker/latest-scripts/run_coqui_survey_sim.sh gui:=false           # headless Gazebo
 #   ./docker/latest-scripts/run_coqui_survey_sim.sh show_truth:=false    # hide true frog markers in RViz

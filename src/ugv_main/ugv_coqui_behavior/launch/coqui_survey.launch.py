@@ -1,7 +1,7 @@
 """ROBOT side of the Coqui survey: localization, traversability, Nav2 (+ collision monitor),
 microphone array, pan-tilt camera, and the survey mission.
 
-    ros2 launch ugv_coqui_behavior coqui_survey.launch.py [profile:=forest|hill]
+    ros2 launch ugv_coqui_behavior coqui_survey.launch.py [profile:=forest|hill|park]
          [localization:=lidar|ekf|slam|perfect] [use_sim_time:=true|false]
          [collision_monitor:=true|false] [rviz:=true|false]
          [nav2_params_file:=/path/to/custom_nav2.yaml] [bt_xml:=/path/to/custom_bt.xml]

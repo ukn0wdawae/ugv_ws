@@ -118,8 +118,17 @@ def main():
     execs_perf = [n.node_executable for n in nodes_perf]
     assert 'gt_odom_bridge' in execs_perf and 'ekf_node' not in execs_perf
 
+    # 4) profile:=park with sim:=true + randomize:=true resolves both robot and Gazebo sim sides cleanly
+    nodes_park = _collect_nodes(mod.generate_launch_description(), {
+        'profile': 'park', 'localization': 'lidar', 'sim': 'true', 'gui': 'false',
+        'randomize': 'true', 'seed': '42', 'rviz': 'false',
+    })
+    execs_park = [n.node_executable for n in nodes_park]
+    for need in ('lidar_localizer', 'coqui_sound_emitter', 'coqui_survey', 'mic_array_localizer'):
+        assert need in execs_park, f'{need} missing in profile:=park sim launch: {execs_park}'
+
     print(f'PASS: launch resolution verified for lidar ({len(nodes_lidar)} nodes), slam ({len(nodes_slam)} nodes, 1 rviz), '
-          f'ekf ({len(nodes_ekf)} nodes), and perfect ({len(nodes_perf)} nodes)!')
+          f'ekf ({len(nodes_ekf)} nodes), perfect ({len(nodes_perf)} nodes), and park+sim ({len(nodes_park)} nodes)!')
 
 
 if __name__ == '__main__':

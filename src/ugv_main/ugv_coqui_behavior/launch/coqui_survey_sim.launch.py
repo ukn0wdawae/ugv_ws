@@ -1,6 +1,6 @@
 """SIMULATION side of the Coqui survey: Gazebo world with the frogs + robot + the frogs' calls.
 
-    ros2 launch ugv_coqui_behavior coqui_survey_sim.launch.py [profile:=forest|hill]
+    ros2 launch ugv_coqui_behavior coqui_survey_sim.launch.py [profile:=forest|hill|park]
          [gui:=true] [follow:=false] [show_truth:=false] [seed:=auto|<N>] [randomize:=true|false]
          [randomize_spawn:=false] [motor_noise_gain:=0.06] [overlap_prob:=0.25] [echo_gain:=0.12]
          [schedule:=chorus|turns] [call_variation:=true]
@@ -238,7 +238,7 @@ def generate_launch_description():
     os.environ['UGV_MODEL'] = ROBOT_MODEL   # read by spawn_ugv / robot_state_publisher launch files
     return LaunchDescription([
         DeclareLaunchArgument('profile', default_value='forest',
-                              description='world profile (forest | hill); picks <profile>_coqui_survey.world and spawn'),
+                              description='world profile (forest | hill | park); picks <profile>_coqui_survey.world and spawn'),
         DeclareLaunchArgument('world', default_value='', description='override world path'),
         DeclareLaunchArgument('truth_file', default_value='', description='override frog truth file'),
         DeclareLaunchArgument('truth_out', default_value='',

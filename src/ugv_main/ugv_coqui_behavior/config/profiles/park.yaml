@@ -1,0 +1,26 @@
+# Profile: park obstacle course & paths (park.world / park_coqui_survey.world), manicured lawn and
+# paved walkways with upright park trees (`tree_8`), sprawling multi-stem shrub thickets (`arbolpartes4`),
+# wooden picnic tables, park benches, trash bins, and street lamps.
+# Merged on top of survey_base.yaml (`survey:`) and nav2_survey_base.yaml (`nav2:`).
+# Trailhead initial pose (x, y, z, yaw) at the east park walkway entrance so wheel-encoder odom
+# (starting at 0,0) aligns with survey_area without reading any simulation ground truth.
+initial_pose: [47.0, 1.0, 2.99, 3.05]
+survey:
+  coqui_survey:
+    ros__parameters:
+      # Covers the east and central park walkways, lawns, shrub thickets, trees, benches, and picnic tables
+      # while staying >= 1 m inside the `parque` terrain mesh boundaries (`[-50.0, 49.5] x [-26.5, 23.2]`).
+      survey_area: [12.0, 48.5, -18.5, 17.5]
+      max_mission_sec: 3600.0
+nav2:
+  local_costmap:
+    local_costmap:
+      ros__parameters:
+        inflation_layer:
+          inflation_radius: 0.32
+  global_costmap:
+    global_costmap:
+      ros__parameters:
+        # Sized at 10 cm resolution so the entire 36.5 x 36.0 m park survey box stays inside the rolling window
+        width: 56
+        height: 50
