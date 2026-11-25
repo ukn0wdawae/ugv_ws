@@ -55,6 +55,7 @@ run_ros() {
   export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-89}"
   local n2="${NAV2_PARAMS:-$WS_ROOT/src/ugv_main/ugv_coqui_behavior/config/nav2_survey_base.yaml}"
   python3 "$WS_ROOT/tests/ros/test_nav2_costmap_layers.py" --nav2-params "$n2"
+  python3 "$WS_ROOT/tests/ros/test_collision_monitor_directionality.py" --nav2-params "$n2"
   python3 "$WS_ROOT/tests/ros/test_launch_resolution.py"
 }
 

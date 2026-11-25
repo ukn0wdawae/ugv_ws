@@ -91,6 +91,16 @@ def main():
         assert execs_lidar.count(need) == 1, f'{need} must run exactly once in lidar mode: {execs_lidar}'
     assert 'rtabmap' not in execs_lidar and 'static_transform_publisher' not in execs_lidar
     assert not any('navsat' in (ex or '') or 'gps' in (ex or '') for ex in execs_lidar), 'the forest is GPS-denied'
+    for exe_need in ('controller_server', 'behavior_server'):
+        matches = [n for n in nodes_lidar if n.node_executable == exe_need]
+        assert len(matches) == 1, f'expected 1 {exe_need}, got {len(matches)}'
+        raw_remaps = getattr(matches[0], '_Node__remappings', None) or []
+        remaps = [(
+            ''.join(s.perform(LaunchContext()) for s in normalize_to_list_of_substitutions(src)),
+            ''.join(s.perform(LaunchContext()) for s in normalize_to_list_of_substitutions(dst)),
+        ) for src, dst in raw_remaps]
+        assert ('cmd_vel', 'cmd_vel_nav') in remaps, (
+            f'{exe_need} must remap cmd_vel -> cmd_vel_nav, got {remaps}')
 
     # 2) localization:=ekf (dead reckoning) + use_sim_time:=false (hardware mode)
     nodes_ekf = _collect_nodes(mod.generate_launch_description(), {

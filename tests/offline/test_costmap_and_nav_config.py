@@ -76,8 +76,11 @@ def test_bt_never_wipes_global_costmap(nav_style):
 
 
 def test_safety_net_collision_monitor_and_tight_tf_tolerance(nav2_cfg, nav_style):
-    """Regression for missing safety net: TF tolerance <= 0.25 s, stale sensor expected_update_rate
-    configured, and collision_monitor defined when required by the style."""
+    """Regression for missing safety net & BackUp deadlock:
+    - TF tolerance <= 0.25 s across local_costmap, global_costmap, and behavior_server.
+    - collision_monitor must subscribe to cmd_vel_smoothed -> cmd_vel with velocity-aware
+      FootprintApproach (`action_type: approach`) rather than a static 360-deg `action_type: stop`
+      box (which is direction-blind in Nav2 Humble and deadlocks BackUp / slope_descent)."""
     lc = _get_costmap_params(nav2_cfg, 'local_costmap')
     gc = _get_costmap_params(nav2_cfg, 'global_costmap')
     bs = nav2_cfg['behavior_server']['ros__parameters']
@@ -87,9 +90,23 @@ def test_safety_net_collision_monitor_and_tight_tf_tolerance(nav2_cfg, nav_style
     if nav_style.get('require_collision_monitor', False):
         assert 'collision_monitor' in nav2_cfg, 'Nav2 config must include collision_monitor safety net'
         cm = nav2_cfg['collision_monitor']['ros__parameters']
+        assert cm.get('cmd_vel_in_topic') == 'cmd_vel_smoothed'
         assert cm.get('cmd_vel_out_topic') == 'cmd_vel'
         assert cm.get('source_timeout', 99.0) <= 3.0
-        assert 'PolygonStop' in cm.get('polygons', [])
+        polys = cm.get('polygons', [])
+        assert 'FootprintApproach' in polys, f'collision_monitor must include FootprintApproach, got {polys}'
+        fa = cm.get('FootprintApproach', {})
+        assert fa.get('action_type') == 'approach'
+        assert fa.get('footprint_topic') in ('local_costmap/published_footprint', '/local_costmap/published_footprint')
+        assert 0.02 <= float(fa.get('simulation_time_step', 0.0)) <= 0.15
+        assert 0.5 <= float(fa.get('time_before_collision', 0.0)) <= 2.5
+        assert 1 <= int(fa.get('max_points', 0)) <= 5
+        for pname in polys:
+            pcfg = cm.get(pname, {})
+            if pcfg.get('enabled', True):
+                assert pcfg.get('action_type') != 'stop', (
+                    f'{pname} uses direction-blind action_type=stop in Humble, which deadlocks BackUp '
+                    f'when reversing away from a front obstacle; use FootprintApproach (action_type=approach)')
         assert cm.get('observation_sources'), 'collision_monitor must subscribe to at least one obstacle source'
 
 

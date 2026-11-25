@@ -222,3 +222,48 @@ def test_gazebo_model_meshes_and_base_link_chassis_resolution(ws_root, tmp_path)
         sh_txt = open(sh_path, encoding='utf-8').read()
         assert '[ ! -d /root/.gazebo/models/ugv_description ]' not in sh_txt, (
             f'{sh_path} still skips mesh update when stale /root/.gazebo/models/ugv_description exists')
+
+
+def test_behavior_server_routes_through_velocity_smoother_and_collision_monitor(ws_root):
+    """Regression: behavior_server (BackUp, Spin, DriveOnHeading) must remap ('cmd_vel', 'cmd_vel_nav')
+    just like controller_server so recovery behaviors never publish straight to /cmd_vel bypassing
+    velocity_smoother and collision_monitor, and velocity_smoother must permit negative BackUp speed."""
+    import yaml
+
+    launch_path = os.path.join(
+        ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'launch', 'coqui_survey.launch.py')
+    tree = ast.parse(open(launch_path, encoding='utf-8').read())
+
+    captured_nodes = []
+
+    class _FakeNode:
+        def __init__(self, **kwargs):
+            captured_nodes.append(kwargs)
+
+    ns = {'Node': _FakeNode}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == '_build_nav2_nodes':
+            mod_ast = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
+            exec(compile(mod_ast, launch_path, 'exec'), ns)
+
+    ns['_build_nav2_nodes']('/tmp/fake_nav2.yaml', True, True)
+    by_exec = {n['executable']: n for n in captured_nodes}
+    for exe in ('controller_server', 'behavior_server'):
+        assert exe in by_exec, f'{exe} missing from _build_nav2_nodes'
+        assert ('cmd_vel', 'cmd_vel_nav') in by_exec[exe]['remappings'], (
+            f'{exe} must remap cmd_vel -> cmd_vel_nav so it flows through velocity_smoother & collision_monitor')
+    assert ('cmd_vel', 'cmd_vel_nav') in by_exec['velocity_smoother']['remappings']
+    assert ('cmd_vel_smoothed', 'cmd_vel_smoothed') in by_exec['velocity_smoother']['remappings']
+
+    # Also verify collision_monitor:=false fallback routes velocity_smoother straight to cmd_vel
+    captured_nodes.clear()
+    ns['_build_nav2_nodes']('/tmp/fake_nav2.yaml', True, False)
+    by_exec_no_cm = {n['executable']: n for n in captured_nodes}
+    assert ('cmd_vel', 'cmd_vel_nav') in by_exec_no_cm['behavior_server']['remappings']
+    assert ('cmd_vel_smoothed', 'cmd_vel') in by_exec_no_cm['velocity_smoother']['remappings']
+
+    # Verify velocity_smoother min_velocity[0] permits BackUp's reverse speed in bt_commit_to_path.xml
+    nav2_cfg = yaml.safe_load(open(os.path.join(
+        ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config', 'nav2_survey_base.yaml')))
+    vs_min_vx = float(nav2_cfg['velocity_smoother']['ros__parameters']['min_velocity'][0])
+    assert vs_min_vx <= -0.20, f'velocity_smoother min_velocity[0]={vs_min_vx} would clamp BackUp (-0.15 m/s)'
