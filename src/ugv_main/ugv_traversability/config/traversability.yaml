@@ -56,7 +56,7 @@ terrain_traversability:
 
     # Cost thresholds: below *_safe -> 0, at/above *_critical -> lethal (100)
     slope_safe_deg: 8.0             # flat trails (<= 8 deg) stay cost 0; steeper slopes build cost so Nav2 prefers low-slope routes
-    slope_critical_deg: 24.0        # blocks dangerous >=24 deg off-road hillsides while allowing smooth switchbacks
+    slope_critical_deg: 23.0        # blocks >=23 deg off-road hillsides while keeping the entire 151 m switchback road open
     step_safe: 0.02
     step_critical: 0.045
     roughness_safe: 0.010

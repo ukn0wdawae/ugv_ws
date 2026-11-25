@@ -182,3 +182,32 @@ def test_published_terrain_fits_the_robot_tf_with_3d_odometry():
     ground_in_map = 2.65
     assert abs(ground_in_map - height_shift(T_fr, T_tf, odom_2d=False) - T_tf[2, 3]) < 1e-9
     assert height_shift(T_fr, T_tf, odom_2d=True) == 0.0       # 2D odometry: no height in the TF to fit
+
+
+def test_sparse_frontier_rim_on_steep_slope_never_defaults_to_free_green(trav_cfg):
+    """Regression (2026-11-25 hill red-zone bug): at the outer rim of a scan on a 26 deg hillside,
+    sparse lidar hits have < min_valid_ratio cells in the 7x7 plane window (`ok=False`, `slope=NaN`)
+    while `step_heights` is finite (< step_critical). Previously `known` included those cells and
+    defaulted NaN slope to `s_n = 0.0` (cost=0 green!), luring frontier exploration onto steep cliffs."""
+    p, _ = _params_from_yaml(trav_cfg)
+    n = 80
+    x = (np.arange(n) - n / 2) * p.resolution
+    X, Y = np.meshgrid(x, x)
+    h = np.tan(math.radians(26.0)) * X
+    # Beyond X = 0.5 is unseen (NaN); in the sparse frontier band 0.25..0.50 only isolated pairs exist
+    h[X > 0.50] = np.nan
+    rim = (X > 0.25) & (X <= 0.50)
+    keep = ((np.arange(n)[:, None] % 5 == 0) & (np.arange(n)[None, :] % 4 == 0))
+    h[rim & ~keep] = np.nan
+
+    layers = compute_traversability(h, p)
+    cost = layers['cost']
+    tcost = layers['terrain_cost']
+    # No known cell anywhere on this 26 deg hillside may be marked low-cost (< 65) or free (0)!
+    assert not np.any((cost >= 0) & (cost < 65)), (
+        f'sparse frontier rim on 26 deg slope leaked fake low-cost cells: {np.unique(cost[(cost >= 0) & (cost < 65)])}')
+    assert not np.any((tcost >= 0) & (tcost < 65)), (
+        f'global terrain_cost leaked fake low-cost cells on 26 deg slope: {np.unique(tcost[(tcost >= 0) & (tcost < 65)])}')
+    # Dense interior of the 26 deg slope is strictly lethal (100)
+    dense = (X > -1.0) & (X < 0.0) & (np.abs(Y) < 1.0)
+    assert (cost[dense] == 100).all()

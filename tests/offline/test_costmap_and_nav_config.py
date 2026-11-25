@@ -143,3 +143,22 @@ def test_frog_model_has_no_invisible_collision_pillar_and_hill_grass_matches_for
         assert grass_blocks, f'no grass models found in {wname}'
         solid = sum(b.count('<collide_without_contact>0</collide_without_contact>') for b in grass_blocks)
         assert solid == 0, f'{wname} still has {solid} solid grass collision blocks'
+
+
+def test_hill_world_uses_seamless_traversable_meshes_without_stl_crack_filler(ws_root):
+    """Regression (2026-11-25 hill mesh wobble & untextured STL band):
+    hill_coqui_survey.world must use hill_terrain_traversable COLLADA meshes (with TEXCOORD UVs)
+    and must NOT include the dropped untextured hill_ground.stl crack filler."""
+    wpath = os.path.join(ws_root, 'src', 'ugv_main', 'ugv_gazebo', 'worlds', 'hill_coqui_survey.world')
+    txt = open(wpath, encoding='utf-8').read()
+    assert 'model://hill_terrain_traversable/meshes/hill_traversable.dae' in txt
+    assert 'model://hill_terrain_traversable/meshes/path_traversable.dae' in txt
+    assert 'hill_ground.stl' not in txt
+    meshes_dir = os.path.join(
+        ws_root, 'src', 'ugv_main', 'ugv_gazebo', 'models', 'hill_terrain_traversable', 'meshes'
+    )
+    for fn in ('hill_traversable.dae', 'path_traversable.dae'):
+        p = os.path.join(meshes_dir, fn)
+        assert os.path.isfile(p), f'missing generated mesh {p}'
+        content = open(p, encoding='utf-8').read()
+        assert 'TEXCOORD' in content, f'{fn} is missing UV texture coordinates'

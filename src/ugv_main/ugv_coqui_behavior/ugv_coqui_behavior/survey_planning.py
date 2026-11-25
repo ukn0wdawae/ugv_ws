@@ -70,6 +70,19 @@ class Grid:
         vals = sub[disc]
         return int(vals.max()) if vals.size else -1
 
+    def has_unknown_disc(self, x, y, radius):
+        """True if any cell inside `radius` around (x, y) is unknown (< 0) or outside the grid."""
+        cx, cy = self.cell(x, y)
+        r = max(0, int(math.ceil(radius / self.resolution)))
+        if cx - r < 0 or cy - r < 0 or cx + r >= self.width or cy + r >= self.height:
+            return True
+        x0, x1 = cx - r, cx + r + 1
+        y0, y1 = cy - r, cy + r + 1
+        sub = self.data[y0:y1, x0:x1]
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        disc = (xx - cx) ** 2 + (yy - cy) ** 2 <= r * r
+        return bool(np.any(sub[disc] < 0))
+
     def is_free(self, x, y, clearance, lethal, allow_unknown=True):
         if not allow_unknown and self.cost(x, y) < 0:
             return False
@@ -88,9 +101,9 @@ class Grid:
                 return True
         return False
 
-    def nearest_free(self, x, y, clearance, lethal, max_search=1.5, step=None):
+    def nearest_free(self, x, y, clearance, lethal, max_search=1.5, step=None, allow_unknown=True):
         """Closest free point to (x, y) within max_search, spiralling out; None if none."""
-        if self.is_free(x, y, clearance, lethal):
+        if self.is_free(x, y, clearance, lethal, allow_unknown=allow_unknown):
             return x, y
         step = step or max(self.resolution * 2, 0.1)
         r = step
@@ -100,7 +113,7 @@ class Grid:
             for k in range(n):
                 a = 2 * math.pi * k / n
                 px, py = x + r * math.cos(a), y + r * math.sin(a)
-                if self.is_free(px, py, clearance, lethal):
+                if self.is_free(px, py, clearance, lethal, allow_unknown=allow_unknown):
                     best = (px, py)
                     break
             if best:
@@ -219,20 +232,42 @@ def is_cell_covered(cell_xy, listened, cover_radius, moving_listened=None, movin
     return False
 
 
+def is_station_impassable(cell_xy, grid, cfg):
+    """True when `cell_xy` and its full `snap_search_m` neighbourhood have been observed (no unknown
+    cells left) and contain no free drivable spot (e.g. a station sitting on a steep mountain cliff)."""
+    if grid is None or not grid.inside(*cell_xy):
+        return False
+    search_r = float(cfg['snap_search_m'])
+    if grid.has_unknown_disc(cell_xy[0], cell_xy[1], search_r):
+        return False
+    return grid.nearest_free(
+        cell_xy[0], cell_xy[1], cfg['clearance_m'], cfg['lethal_cost'], search_r, allow_unknown=False
+    ) is None
+
+
 def station_candidates(robot_xy, cells, listened, cover_radius, failed, grid, cfg,
-                       known=None, moving_listened=None, moving_cover_radius=None):
+                       known=None, moving_listened=None, moving_cover_radius=None, impassable=None):
     """Uncovered coverage cells, snapped to a free spot, nearest first.
-    listened: positions where the robot has already listened (stations, hunt steps).
-    failed:   goals Nav2 could not reach (skipped within failed_radius).
-    known:    recorded frogs to keep clear of (frog_keepout_m)."""
+    listened:   positions where the robot has already listened (stations, hunt steps).
+    failed:     goals Nav2 could not reach (skipped within failed_radius).
+    known:      recorded frogs to keep clear of (frog_keepout_m).
+    impassable: set of station cells already mapped as completely surrounded by steep/lethal terrain."""
     keepout = float(cfg.get('frog_keepout_m', 0.9))
     out = []
     for c in cells:
+        if impassable and c in impassable:
+            continue
         if is_cell_covered(c, listened, cover_radius, moving_listened, moving_cover_radius):
             continue
         goal = c
         if grid is not None and grid.inside(*c):
-            goal = grid.nearest_free(c[0], c[1], cfg['clearance_m'], cfg['lethal_cost'], cfg['snap_search_m'])
+            # When the station cell itself has been seen (cost >= 0) and is blocked (e.g. steep red slope
+            # or bush), snap ONLY to seen-free ground so it never snaps uphill into unseen (-1) cliff space.
+            seen_cell = grid.cost(*c) >= 0
+            goal = grid.nearest_free(
+                c[0], c[1], cfg['clearance_m'], cfg['lethal_cost'], cfg['snap_search_m'],
+                allow_unknown=not seen_cell,
+            )
             if goal is None:
                 continue
         if in_frog_keepout(goal, known, keepout):
@@ -308,6 +343,7 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
     head_w = float(cfg.get('frontier_heading_penalty_m', 2.0))
     whisper_w = float(cfg.get('whisper_bias_m', 5.0))
     clearance = float(cfg['clearance_m'])
+    f_clear = max(clearance, float(cfg.get('frontier_clearance_m', 0.0)), 2.0 * grid.resolution)
     lethal = int(cfg['lethal_cost'])
     failed_r = float(cfg['failed_radius_m'])
 
@@ -340,10 +376,10 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
             wx = grid.origin_x + (c0x + px_i + 0.5) * grid.resolution
             wy = grid.origin_y + (c0y + py_i + 0.5) * grid.resolution
             d2 = (wx - mx) ** 2 + (wy - my) ** 2
-            if d2 < best_d2 and grid.is_free(wx, wy, clearance, lethal, allow_unknown=False):
+            if d2 < best_d2 and grid.is_free(wx, wy, f_clear, lethal, allow_unknown=False):
                 best_d2, best_pt = d2, (wx, wy)
         if best_pt is None:
-            best_pt = grid.nearest_free(mx, my, clearance, lethal, max_search=1.0)
+            best_pt = grid.nearest_free(mx, my, f_clear, lethal, max_search=1.0, allow_unknown=False)
             if best_pt is None or grid.cost(*best_pt) < 0:
                 continue
         gx, gy = best_pt
@@ -359,8 +395,8 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
             continue
         heading_err = abs(wrap(math.atan2(gy - ry, gx - rx) - float(robot_yaw))) / math.pi
         terrain_w = float(cfg.get('terrain_cost_weight', 0.08))
-        cell_cost = max(0, grid.cost(gx, gy))
-        score = dist - size_w * min(len(comp), 40) + head_w * heading_err + terrain_w * cell_cost
+        near_cost = max(0, grid.cost(gx, gy), grid.max_cost_disc(gx, gy, f_clear))
+        score = dist - size_w * min(len(comp), 40) + head_w * heading_err + terrain_w * near_cost
         if prev_goal is not None and math.hypot(gx - prev_goal[0], gy - prev_goal[1]) <= 3.0:
             score -= float(cfg.get('frontier_commit_bonus_m', 3.0))
         if weak_rays:
@@ -1035,6 +1071,28 @@ class GridPlanner:
 
 def path_length(points):
     return float(sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:])))
+
+
+def path_crosses_lethal(points, grid, lethal_cost, skip_start_m=0.45):
+    """True if a planned path steps onto known cells with cost >= lethal_cost (e.g. NavfnPlanner
+    cutting across non-lethal cost 65..90 red slopes in global_costmap). Skips the first
+    `skip_start_m` so a robot already standing on a sloped cell can still plan out to flatter ground."""
+    if grid is None or len(points) < 2:
+        return False
+    traveled = 0.0
+    step = max(grid.resolution * 0.5, 0.05)
+    for a, b in zip(points, points[1:]):
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        if traveled + seg <= skip_start_m:
+            traveled += seg
+            continue
+        t0 = max(0.0, (skip_start_m - traveled) / max(seg, 1e-9))
+        n = max(2, int(math.ceil(seg * (1.0 - t0) / step)) + 1)
+        for t in np.linspace(t0, 1.0, n):
+            if grid.cost(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])) >= lethal_cost:
+                return True
+        traveled += seg
+    return False
 
 
 def path_terrain_cost(points, grid, slope_weight=3.0):

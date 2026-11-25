@@ -60,7 +60,7 @@
           <pose frame="">0 0 0 0 -0 0</pose>
           <geometry>
             <mesh>
-              <uri>model://hill/hill_path.dae</uri>
+              <uri>model://hill_terrain_traversable/meshes/hill_traversable.dae</uri>
               <scale>50 25 30</scale>
             </mesh>
           </geometry>
@@ -80,7 +80,7 @@
           <pose frame="">0 0 0 0 -0 0</pose>
           <geometry>
             <mesh>
-              <uri>model://hill/hill_path.dae</uri>
+              <uri>model://hill_terrain_traversable/meshes/hill_traversable.dae</uri>
               <scale>50 25 30</scale>
             </mesh>
           </geometry>
@@ -156,7 +156,7 @@
           <pose frame="">0 0 0 0 -0 0</pose>
           <geometry>
             <mesh>
-              <uri>model://path/path.dae</uri>
+              <uri>model://hill_terrain_traversable/meshes/path_traversable.dae</uri>
               <scale>50 25 30</scale>
             </mesh>
           </geometry>
@@ -176,7 +176,7 @@
           <pose frame="">0 0 0 0 -0 0</pose>
           <geometry>
             <mesh>
-              <uri>model://path/path.dae</uri>
+              <uri>model://hill_terrain_traversable/meshes/path_traversable.dae</uri>
               <scale>50 25 30</scale>
             </mesh>
           </geometry>
@@ -233,71 +233,6 @@
       <static>1</static>
       <allow_auto_disable>1</allow_auto_disable>
       <pose frame="">0.936367 -4.17041 0 0 -0 0</pose>
-    </model>
-    <!-- Crack filler: closes the gaps between hill_path.dae and path.dae (both sides
-         of the path) so wheels cannot drop in. Mesh is in world coordinates and sits
-         4 mm under the real surfaces. Regenerate: gazebo_models/hill_ground/generate_hill_ground.py -->
-    <model name='hill_ground'>
-      <static>1</static>
-      <pose frame=''>0 0 0 0 -0 0</pose>
-      <link name='link'>
-        <collision name='collision'>
-          <laser_retro>1</laser_retro>
-          <max_contacts>10</max_contacts>
-          <geometry>
-            <mesh>
-              <uri>model://hill_ground/hill_ground.stl</uri>
-            </mesh>
-          </geometry>
-          <surface>
-            <friction>
-              <ode>
-                <mu>0.92</mu>
-                <mu2>0.92</mu2>
-                <fdir1>0 0 0</fdir1>
-                <slip1>0.0</slip1>
-                <slip2>0.0</slip2>
-              </ode>
-              <torsional>
-                <coefficient>0.25</coefficient>
-                <patch_radius>0.012</patch_radius>
-                <surface_radius>0.040</surface_radius>
-                <use_patch_radius>1</use_patch_radius>
-                <ode>
-                  <slip>0.0</slip>
-                </ode>
-              </torsional>
-            </friction>
-            <bounce>
-              <restitution_coefficient>0</restitution_coefficient>
-              <threshold>1e+06</threshold>
-            </bounce>
-            <contact>
-              <ode>
-                <kp>600000.0</kp>
-                <kd>60.0</kd>
-                <max_vel>0.1</max_vel>
-                <min_depth>0.001</min_depth>
-              </ode>
-            </contact>
-          </surface>
-        </collision>
-        <visual name='visual'>
-          <cast_shadows>0</cast_shadows>
-          <geometry>
-            <mesh>
-              <uri>model://hill_ground/hill_ground.stl</uri>
-            </mesh>
-          </geometry>
-          <material>
-            <script>
-              <uri>model://hill/materials/scripts</uri>
-              <uri>model://hill/materials/textures</uri>
-              <name>vrc/hill</name>
-            </script>
-          </material>
-        </visual>
-      </link>
     </model>
     <!-- Invisible boundary walls just inside the terrain edge (x -49.45..49.0,
          y -24.57..24.35, z 1..21) so the rover cannot drive off the map.
@@ -31391,13 +31326,13 @@
       <name>coqui_01</name>
       <uri>model://coqui_frog</uri>
       <static>true</static>
-      <pose>30.0 -13.9 2.578 0 0 0.069</pose>
+      <pose>30.0 -13.9 2.603 0 0 0.069</pose>
     </include>
     <include>
       <name>coqui_02</name>
       <uri>model://coqui_frog</uri>
       <static>true</static>
-      <pose>16.1 -11.5 2.702 0 0 -0.056</pose>
+      <pose>16.1 -11.5 2.706 0 0 -0.056</pose>
     </include>
     <include>
       <name>coqui_03</name>
@@ -31409,19 +31344,19 @@
       <name>coqui_04</name>
       <uri>model://coqui_frog</uri>
       <static>true</static>
-      <pose>-36.34 -9.62 7.15 0 0 -0.043</pose>
+      <pose>-36.34 -9.62 7.612 0 0 -0.043</pose>
     </include>
     <include>
       <name>coqui_05</name>
       <uri>model://coqui_frog</uri>
       <static>true</static>
-      <pose>6.0 12.7 12.937 0 0 -0.607</pose>
+      <pose>6.0 12.7 12.979 0 0 -0.607</pose>
     </include>
     <include>
       <name>coqui_06</name>
       <uri>model://coqui_frog</uri>
       <static>true</static>
-      <pose>36.0 12.6 12.855 0 0 -1.304</pose>
+      <pose>36.0 12.6 12.942 0 0 -1.304</pose>
     </include>
   </world>
 </sdf>

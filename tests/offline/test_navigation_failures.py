@@ -172,3 +172,38 @@ def test_goal_timeout_increments_fail_streak_and_cooldown_resets(ws_root, survey
     assert 'self.nav_fail_streak += 1' in snippet, 'TIMEOUT branch must increment nav_fail_streak!'
     # Verify syntax is clean
     ast.parse(node_src)
+
+
+def test_hillside_red_zone_path_and_station_snap_guards(survey_cfg):
+    """Regression (2026-11-25 hill red-zone run):
+    1) path_crosses_lethal rejects Nav2 paths cutting across cost >= lethal_cost (65..90) red slopes,
+       while allowing a robot already standing on a sloped cell (< 0.45 m from start) to exit to flat ground.
+    2) station_candidates never snaps a mapped blocked hillside station uphill into unknown (-1) cliff space.
+    3) is_station_impassable retires stations only once their full snap_search_m disc is mapped blocked."""
+    cfg = _cfg(survey_cfg)
+    lethal = int(cfg['lethal_cost'])
+    g = _world(size=20.0, origin=(-10.0, -10.0), res=0.1, fill=0)
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+
+    # Band y in [0.5, 3.0] is mapped steep red slope (cost=80 >= 65); y > 3.0 is unseen (-1) cliff
+    g.data[(Y >= 0.5) & (Y <= 3.0)] = 80
+    g.data[Y > 3.0] = -1
+
+    # 1) Shortcut across cost=80 red band is rejected; flat trail path is accepted; escape from y=0.6->y=-1.0 is allowed
+    assert sp.path_crosses_lethal([(0.0, 0.0), (0.0, 2.5)], g, lethal) is True
+    assert sp.path_crosses_lethal([(0.0, -1.0), (5.0, -1.0)], g, lethal) is False
+    assert sp.path_crosses_lethal([(0.0, 0.6), (0.0, 0.3), (0.0, -1.0)], g, lethal) is False
+
+    # 2) Station at (0.0, 2.0) on mapped red slope (1.5 m from flat y<0.5, 1.0 m from unknown y>3.0):
+    #    with snap_search_m=1.4 m it cannot reach flat y<0.5 and MUST NOT snap uphill into unknown y>3.0!
+    tight_cfg = dict(cfg, snap_search_m=1.4)
+    cands = sp.station_candidates((0.0, -1.0), [(0.0, 2.0)], [], 7.0, [], g, tight_cfg)
+    assert cands == [], f'mapped hillside station snapped into unknown cliff: {cands}'
+    # Still has unknown cells inside 1.4 m (y in [3.0, 3.4]) -> not permanently retired yet
+    assert sp.is_station_impassable((0.0, 2.0), g, tight_cfg) is False
+
+    # Once y > 3.0 is also mapped as steep cliff (cost=85), station is permanently retired as impassable
+    g.data[Y > 3.0] = 85
+    assert sp.is_station_impassable((0.0, 2.0), g, tight_cfg) is True

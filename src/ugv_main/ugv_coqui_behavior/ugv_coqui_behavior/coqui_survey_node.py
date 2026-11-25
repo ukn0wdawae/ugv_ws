@@ -265,6 +265,7 @@ class CoquiSurveyNode(Node):
         self.state = 'INIT'
         self.listened = []          # stationary listening spots (full cover_radius_m)
         self.moving_listened = []   # moving pass samples (narrower moving_cover_radius_m)
+        self.impassable_cells = set()  # coverage stations mapped as completely surrounded by steep/lethal terrain
         self.failed_ts = []         # [(x, y, retry_after_t)] failed exploration goals with cooldown
         self.cooldown_resets = 0
         self.good_spots = []        # places Nav2 has driven the robot to successfully
@@ -660,13 +661,16 @@ class CoquiSurveyNode(Node):
         pts = [(p.pose.position.x, p.pose.position.y) for p in r.result.path.poses]
         if math.hypot(pts[-1][0] - x, pts[-1][1] - y) > 0.6:   # planner tolerance landed elsewhere
             return None
-        return sp.path_terrain_cost(pts, self.grid(), self.cfg['path_slope_weight'])
+        g_map = self.grid()
+        if sp.path_crosses_lethal(pts, g_map, self.cfg['lethal_cost']):
+            return None
+        return sp.path_terrain_cost(pts, g_map, self.cfg['path_slope_weight'])
 
     def best_reachable(self, candidates, extra_cost=None, fast_accept=False):
         """candidates: [(x, y, ...)] in preference order. Plans to the first plan_check_max and
         returns (candidate, path_len) with the lowest (rank + path) cost, or (None, None).
         When fast_accept=True (continuous frontier exploration), accept the first candidate whose
-        planned path is close to straight-line distance instead of making extra RPC round-trips."""
+        planned path is flat and close to straight-line distance instead of making extra RPC round-trips."""
         p = self.pose(quiet=True) if fast_accept else None
         best, best_cost = None, None
         for rank, cand in enumerate(candidates[:self.cfg['plan_check_max']]):
@@ -675,7 +679,7 @@ class CoquiSurveyNode(Node):
                 continue
             if fast_accept and p is not None:
                 straight = math.hypot(cand[0] - p[0], cand[1] - p[1])
-                if L <= 1.6 * straight + 2.5:
+                if L <= 1.25 * straight + 0.8:
                     return cand, L
             cost = L + (extra_cost(cand, rank) if extra_cost else 0.0)
             if best_cost is None or cost < best_cost:
@@ -1198,8 +1202,9 @@ class CoquiSurveyNode(Node):
         if self.time_left() <= 0:
             result = 'time limit'
         elif self.failed_ts and any(
-            not sp.is_cell_covered(c, self.listened, self.cfg['cover_radius_m'],
-                                   self.moving_listened, self.cfg['moving_cover_radius_m'])
+            c not in self.impassable_cells and not sp.is_cell_covered(
+                c, self.listened, self.cfg['cover_radius_m'],
+                self.moving_listened, self.cfg['moving_cover_radius_m'])
             for c in self.cells
         ):
             result = 'no reachable stations left'
@@ -1249,17 +1254,25 @@ class CoquiSurveyNode(Node):
             self.revisit_lead(near_leads[0])
             return True
 
+        # Retire stations whose entire snap_search_m neighbourhood has been mapped as impassable cliff/boulder
+        if grid is not None:
+            for c in self.cells:
+                if c not in self.impassable_cells and sp.is_station_impassable(c, grid, self.cfg):
+                    self.impassable_cells.add(c)
+
         # Check remaining uncovered stations so we know when the full survey box is covered
         all_st_cands = sp.station_candidates(
             (p[0], p[1]), self.cells, self.listened, self.cfg['cover_radius_m'],
             failed, grid, self.cfg, known=self.known,
-            moving_listened=self.moving_listened, moving_cover_radius=self.cfg['moving_cover_radius_m'])
+            moving_listened=self.moving_listened, moving_cover_radius=self.cfg['moving_cover_radius_m'],
+            impassable=self.impassable_cells)
         if not all_st_cands:
             # Distinguish truly covered vs every remaining uncovered station stuck in cooldown!
             uncovered_any = sp.station_candidates(
                 (p[0], p[1]), self.cells, self.listened, self.cfg['cover_radius_m'],
                 [], grid, self.cfg, known=self.known,
-                moving_listened=self.moving_listened, moving_cover_radius=self.cfg['moving_cover_radius_m'])
+                moving_listened=self.moving_listened, moving_cover_radius=self.cfg['moving_cover_radius_m'],
+                impassable=self.impassable_cells)
             if uncovered_any and self.cooldown_resets < int(self.cfg.get('max_cooldown_resets', 2)):
                 self.cooldown_resets += 1
                 self.failed_ts.clear()
@@ -1543,8 +1556,9 @@ class CoquiSurveyNode(Node):
                 if d > self.cfg['standoff_ground_m'] + 1.6:
                     r = self.cfg['standoff_ground_m'] + 1.5
                     sx, sy = est[0] + r * (p[0] - est[0]) / d, est[1] + r * (p[1] - est[1]) / d
-                    snap = grid.nearest_free(sx, sy, self.cfg['clearance_m'], self.cfg['lethal_cost'], 1.0) \
-                        if grid is not None else (sx, sy)
+                    snap = grid.nearest_free(
+                        sx, sy, self.cfg['clearance_m'], self.cfg['lethal_cost'], 1.0, allow_unknown=False
+                    ) if grid is not None else (sx, sy)
                     if snap is not None and not sp.in_frog_keepout(snap, self.known, self.cfg['frog_keepout_m']):
                         self.set_state('VANTAGE', step='staging', goal=[round(snap[0], 2), round(snap[1], 2)])
                         self.navigate(snap[0], snap[1], math.atan2(est[1] - snap[1], est[0] - snap[0]), 'staging')
@@ -1791,8 +1805,13 @@ class CoquiSurveyNode(Node):
         home = getattr(self, 'home', None)
         cells = getattr(self, 'cells', None) or []
         # failed goals are station goals, snapped up to snap_search_m away from their cell centre
-        stations = station_status(cells, list(self.listened), c['cover_radius_m'], self._active_failed(),
-                                  c['failed_radius_m'] + c['snap_search_m'])
+        stations = station_status(
+            cells, list(self.listened), c['cover_radius_m'], self._active_failed(),
+            c['failed_radius_m'] + c['snap_search_m'],
+            moving_listened=list(self.moving_listened),
+            moving_cover_radius=c['moving_cover_radius_m'],
+            impassable=set(self.impassable_cells),
+        )
         t_start = getattr(self, 't_start', None)
         if t_start is None:
             mission_s = 0.0

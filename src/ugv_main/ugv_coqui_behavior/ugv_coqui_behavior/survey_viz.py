@@ -175,17 +175,21 @@ def ray_segments(obs, inlier_mask, estimate, default_len=8.0, max_len=25.0):
 
 
 # ------------------------------------------------------------------------------------ stations
-def station_status(cells, listened, cover_radius, failed, failed_radius):
+def station_status(cells, listened, cover_radius, failed, failed_radius,
+                   moving_listened=None, moving_cover_radius=0.0, impassable=None):
     """Listening stations as the RViz view shows them: [(x, y, status)] in the order of `cells`.
-    'covered'      the robot has listened within cover_radius (as survey_planning.station_candidates counts it)
-    'unreachable'  not covered, and a Nav2 goal within failed_radius of it failed
+    'covered'      the robot has listened within cover_radius (or passed within moving_cover_radius)
+    'unreachable'  not covered, and mapped impassable (cliff/boulder) or a Nav2 goal within failed_radius failed
     'open'         still to visit"""
     out = []
     for c in cells:
         x, y = float(c[0]), float(c[1])
-        if any(math.hypot(x - p[0], y - p[1]) < cover_radius for p in listened):
+        if any(math.hypot(x - p[0], y - p[1]) < cover_radius for p in listened) or (
+            moving_listened and moving_cover_radius > 0.0
+            and any(math.hypot(x - p[0], y - p[1]) < moving_cover_radius for p in moving_listened)
+        ):
             status = 'covered'
-        elif any(math.hypot(x - f[0], y - f[1]) < failed_radius for f in failed):
+        elif (impassable and c in impassable) or any(math.hypot(x - f[0], y - f[1]) < failed_radius for f in failed):
             status = 'unreachable'
         else:
             status = 'open'
