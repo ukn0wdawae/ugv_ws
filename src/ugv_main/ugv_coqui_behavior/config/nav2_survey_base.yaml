@@ -376,25 +376,19 @@ collision_monitor:
     source_timeout: 2.5
     base_shift_correction: true
     stop_pub_timeout: 1.5
+    # Velocity-aware kinematic footprint approach (replaces static direction-blind PolygonStop/PolygonSlow,
+    # which deadlocked BackUp and slope_descent whenever obstacle points sat near the opposite bumper).
     polygons:
-    - PolygonStop
-    - PolygonSlow
-    PolygonStop:
+    - FootprintApproach
+    FootprintApproach:
       type: polygon
-      points: [0.18, 0.13, 0.18, -0.13, -0.17, -0.13, -0.17, 0.13]
-      action_type: stop
+      action_type: approach
+      footprint_topic: local_costmap/published_footprint
+      time_before_collision: 1.2
+      simulation_time_step: 0.1
       max_points: 3
       visualize: true
-      polygon_pub_topic: polygon_stop
-      enabled: true
-    PolygonSlow:
-      type: polygon
-      points: [0.50, 0.20, 0.50, -0.20, -0.22, -0.20, -0.22, 0.20]
-      action_type: slowdown
-      max_points: 5
-      slowdown_ratio: 0.45
-      visualize: true
-      polygon_pub_topic: polygon_slowdown
+      polygon_pub_topic: footprint_approach
       enabled: true
     observation_sources:
     - obstacles_cloud

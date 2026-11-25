@@ -101,7 +101,7 @@ def _build_nav2_nodes(nav2_yaml, use_sim_time_bool, use_collision_monitor):
             name='behavior_server',
             output='screen',
             parameters=[nav2_yaml],
-            remappings=remappings,
+            remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
         ),
         Node(
             package='nav2_bt_navigator',
