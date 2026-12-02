@@ -100,8 +100,12 @@ PARAMS = {
     'traversability_grid_topic': '/terrain_traversability/grid',
     'odom_topic': '/odom',
     'lethal_cost': 65,
+    'frontier_max_cost': 55,
+    'vantage_max_cost': 55,
+    'max_unknown_path_m': 1.2,
+    'slope_hazard_radius_m': 0.65,
     'clearance_m': 0.18,
-    'terrain_cost_weight': 0.08,
+    'terrain_cost_weight': 0.15,
     'path_slope_weight': 3.0,
     # detection / hunt
     'min_detection_snr_db': 7.0,
@@ -166,6 +170,7 @@ PARAMS = {
     'elevated_threshold_m': 0.8,
     'vantage_angles': 16,
     'vantage_extra_radii_m': [0.0, 0.5, 1.0, 2.0],
+    'vantage_fallback_radii_m': [3.0, 4.5, 6.0, 8.0],
     'los_skip_end_m': 0.5,
     'los_cost': 99,
     'no_los_penalty': 10.0,
@@ -269,6 +274,10 @@ class CoquiSurveyNode(Node):
         self.failed_ts = []         # [(x, y, retry_after_t)] failed exploration goals with cooldown
         self.cooldown_resets = 0
         self.good_spots = []        # places Nav2 has driven the robot to successfully
+        self.last_flat_pose = None  # most recent (x, y, z, yaw) where IMU tilt <= slope_flat_deg
+        self.slope_hazards = []     # [(x, y, radius)] tactile IMU-confirmed rollover/stall slope spots
+        self.elevation_book = sp.ElevationBook(resolution=0.50, alpha=0.35)
+        self._last_elev_book_t = -10.0
         self.nav_fail_streak = 0
         self._active_nav_handle = None
         self._last_cover_xy = None
@@ -381,6 +390,8 @@ class CoquiSurveyNode(Node):
         p = self.pose(quiet=True)
         if p is not None:
             self.safety.record_sensor('tf', now_t)
+            if self.imu_slope is not None and self.imu_slope['tilt_deg'] <= float(self.cfg['slope_flat_deg']):
+                self.last_flat_pose = p
         tilt = self.imu_slope['tilt_deg'] if self.imu_slope is not None else None
         code, detail = self.safety.update(
             now_t,
@@ -546,25 +557,41 @@ class CoquiSurveyNode(Node):
                 self.pending_call = (t, bearing, origin, obs, use_for_pos)
 
     def _elev_cb(self, msg):
-        self.elev_msg = msg     # read on demand (ground_z)
+        self.elev_msg = msg     # read on demand (ground_z) and cached into persistent ElevationBook
+        now_t = self.now()
+        if msg is not None and msg.width > 0 and now_t - self._last_elev_book_t >= 1.0:
+            try:
+                tf = self.tf.lookup_transform(self.gf, msg.header.frame_id, Time()).transform
+                a = np.frombuffer(msg.data, np.float32).reshape(-1, msg.point_step // 4)[::4, :3].astype(float)
+                yaw = 2.0 * math.atan2(tf.rotation.z, tf.rotation.w)
+                cs, sn = math.cos(yaw), math.sin(yaw)
+                px = cs * a[:, 0] - sn * a[:, 1] + tf.translation.x
+                py = sn * a[:, 0] + cs * a[:, 1] + tf.translation.y
+                pz = a[:, 2] + tf.translation.z
+                self.elevation_book.update_points(px, py, pz)
+                self._last_elev_book_t = now_t
+            except Exception:
+                pass
 
     def ground_z(self, x, y, radius=0.45):
-        """Measured terrain height (map) around (x, y), or None where the robot has not seen the ground."""
+        """Measured terrain height (map) around (x, y), falling back to persistent ElevationBook,
+        or None where the robot has never seen the ground."""
         msg = self.elev_msg
-        if msg is None or msg.width == 0:
-            return None
-        try:
-            tf = self.tf.lookup_transform(self.gf, msg.header.frame_id, Time()).transform
-        except Exception:
-            return None
-        a = np.frombuffer(msg.data, np.float32).reshape(-1, msg.point_step // 4)[:, :3].astype(float)
-        yaw = 2.0 * math.atan2(tf.rotation.z, tf.rotation.w)
-        cs, sn = math.cos(yaw), math.sin(yaw)
-        px = cs * a[:, 0] - sn * a[:, 1] + tf.translation.x
-        py = sn * a[:, 0] + cs * a[:, 1] + tf.translation.y
-        m = np.hypot(px - x, py - y) <= radius
-        # low percentile: grass and bushes stand on the ground, they are not the ground
-        return float(np.percentile(a[m, 2], 20) + tf.translation.z) if int(m.sum()) >= 5 else None
+        if msg is not None and msg.width > 0:
+            try:
+                tf = self.tf.lookup_transform(self.gf, msg.header.frame_id, Time()).transform
+                a = np.frombuffer(msg.data, np.float32).reshape(-1, msg.point_step // 4)[:, :3].astype(float)
+                yaw = 2.0 * math.atan2(tf.rotation.z, tf.rotation.w)
+                cs, sn = math.cos(yaw), math.sin(yaw)
+                px = cs * a[:, 0] - sn * a[:, 1] + tf.translation.x
+                py = sn * a[:, 0] + cs * a[:, 1] + tf.translation.y
+                m = np.hypot(px - x, py - y) <= radius
+                if int(m.sum()) >= 5:
+                    # low percentile: grass and bushes stand on the ground, they are not the ground
+                    return float(np.percentile(a[m, 2], 20) + tf.translation.z)
+            except Exception:
+                pass
+        return self.elevation_book.ground_z(x, y, radius=max(radius, 1.0))
 
     def _image_cb(self, msg):
         self.image = msg
@@ -614,7 +641,10 @@ class CoquiSurveyNode(Node):
         return t.x, t.y, t.z, yaw_of(tf.transform.rotation)
 
     def grid(self):
-        return sp.Grid.from_msg(self.grid_msg) if self.grid_msg is not None else None
+        if self.grid_msg is None:
+            return None
+        g = sp.Grid.from_msg(self.grid_msg)
+        return sp.apply_hazards(g, self.slope_hazards) if self.slope_hazards else g
 
     def set_state(self, s, **info):
         self.state = s
@@ -663,6 +693,9 @@ class CoquiSurveyNode(Node):
             return None
         g_map = self.grid()
         if sp.path_crosses_lethal(pts, g_map, self.cfg['lethal_cost']):
+            return None
+        max_unk = float(self.cfg.get('max_unknown_path_m', 1.2))
+        if max_unk > 0.0 and sp.path_unknown_run_m(pts, g_map) > max_unk:
             return None
         return sp.path_terrain_cost(pts, g_map, self.cfg['path_slope_weight'])
 
@@ -822,6 +855,8 @@ class CoquiSurveyNode(Node):
             now_t = self.now()
             if p is not None:
                 self._track_distance(p)
+                if self.imu_slope is not None and self.imu_slope['tilt_deg'] <= float(self.cfg['slope_flat_deg']):
+                    self.last_flat_pose = p
             if self.cfg['slope_recovery_enabled'] and p is not None and self.imu_slope is not None:
                 cmd_t, cmd_vx, cmd_wz = self.last_cmd_vel
                 if now_t - cmd_t > 0.6:
@@ -898,6 +933,14 @@ class CoquiSurveyNode(Node):
         if bad_goal is not None:
             self._mark_failed(bad_goal)
         self._mark_failed((p0[0], p0[1]))
+        if reason in ('rollover_guard', 'turn_stall', 'slope_stall', 'boxed_in_on_slope', 'nav_failed_on_slope'):
+            hr = float(self.cfg.get('slope_hazard_radius_m', 0.65))
+            if all(math.hypot(p0[0] - hx, p0[1] - hy) > 0.35 for hx, hy, _ in self.slope_hazards):
+                self.slope_hazards.append((float(p0[0]), float(p0[1]), hr))
+                if len(self.slope_hazards) > 200:
+                    self.slope_hazards = self.slope_hazards[-200:]
+        retrace_target = self.last_flat_pose
+        retrace_active, _ = sr.should_retrace_uphill(p0, retrace_target, self.imu_slope, self.cfg)
         start_tilt = float(self.slope_detector.smooth_tilt_deg)
         t0 = self.now()
         flat_since = None
@@ -921,7 +964,8 @@ class CoquiSurveyNode(Node):
             time.sleep(0.05)
 
         self.set_state('SLOPE_DESCENT', reason=reason, tilt_deg=round(start_tilt, 1),
-                       at=[round(p0[0], 2), round(p0[1], 2)])
+                       at=[round(p0[0], 2), round(p0[1], 2)],
+                       mode='retrace' if retrace_active else 'descent')
         try:
             while rclpy.ok():
                 now_t = self.now()
@@ -980,35 +1024,54 @@ class CoquiSurveyNode(Node):
                 area_arg = self.cfg['survey_area']
 
                 self._check_safety_abort()
-                if now_t < wedge_until:
-                    vx = wedge_sign * float(self.cfg['slope_descent_speed_min'])
-                    wz = wedge_dir * 0.55
-                    dbg = {'blocked': False, 'wedge_escape': True}
-                else:
-                    vx, wz, drive_sign, dbg = sr.choose_descent_cmd(
-                        sinfo, (p_obs[0], p_obs[1], p_obs[3]), obs_grid,
-                        prev_sign=drive_sign, prev_wz=prev_wz, cfg=self.cfg,
-                        survey_area=area_arg, obs_to_map=obs_to_map)
-                    if dbg.get('blocked'):
-                        if blocked_since is None:
-                            blocked_since = now_t
-                    else:
-                        blocked_since = None
-                    # If wedged on a boulder edge (no physical motion for 3.5 s or all arcs blocked 2.0 s),
-                    # briefly arc backward/diagonally away from the rock and re-evaluate downhill.
-                    if now_t - prog_t >= 12.0:
-                        outcome = 'blocked'
+                if retrace_active and retrace_target is not None:
+                    vx, wz, r_sign, dbg = sr.choose_retrace_cmd(
+                        (p_map[0], p_map[1], p_map[3]), retrace_target[:2], sinfo,
+                        obs_grid=obs_grid, cfg=self.cfg,
+                        robot_obs_xy_yaw=(p_obs[0], p_obs[1], p_obs[3]))
+                    if dbg.get('reached') and smooth_tilt <= float(self.cfg['slope_flat_deg']) + 3.0:
+                        outcome = 'flat_ground'
                         break
-                    wedged = ((now_t - prog_t >= 3.5 and now_t - last_wedge_t >= 3.5)
-                              or (blocked_since is not None and now_t - blocked_since >= 2.0))
-                    if wedged:
-                        wedge_sign = -(drive_sign or 1)
-                        wedge_dir = -wedge_dir
-                        wedge_until = now_t + 1.2
-                        last_wedge_t = now_t
+                    if (dbg.get('reached')
+                            or dbg.get('blocked')
+                            or elapsed >= float(self.cfg.get('slope_retrace_max_sec', 12.0))
+                            or (now_t - prog_t >= 3.0)):
+                        # Uphill retrace stalled or hit limit: fall back cleanly to controlled downhill descent
+                        retrace_active = False
+                        prog_t = now_t
                         blocked_since = None
+                    else:
+                        drive_sign = r_sign
+                if not retrace_active:
+                    if now_t < wedge_until:
                         vx = wedge_sign * float(self.cfg['slope_descent_speed_min'])
                         wz = wedge_dir * 0.55
+                        dbg = {'blocked': False, 'wedge_escape': True}
+                    else:
+                        vx, wz, drive_sign, dbg = sr.choose_descent_cmd(
+                            sinfo, (p_obs[0], p_obs[1], p_obs[3]), obs_grid,
+                            prev_sign=drive_sign, prev_wz=prev_wz, cfg=self.cfg,
+                            survey_area=area_arg, obs_to_map=obs_to_map)
+                        if dbg.get('blocked'):
+                            if blocked_since is None:
+                                blocked_since = now_t
+                        else:
+                            blocked_since = None
+                        # If wedged on a boulder edge (no physical motion for 3.5 s or all arcs blocked 2.0 s),
+                        # briefly arc backward/diagonally away from the rock and re-evaluate downhill.
+                        if now_t - prog_t >= 12.0:
+                            outcome = 'blocked'
+                            break
+                        wedged = ((now_t - prog_t >= 3.5 and now_t - last_wedge_t >= 3.5)
+                                  or (blocked_since is not None and now_t - blocked_since >= 2.0))
+                        if wedged:
+                            wedge_sign = -(drive_sign or 1)
+                            wedge_dir = -wedge_dir
+                            wedge_until = now_t + 1.2
+                            last_wedge_t = now_t
+                            blocked_since = None
+                            vx = wedge_sign * float(self.cfg['slope_descent_speed_min'])
+                            wz = wedge_dir * 0.55
 
                 prev_wz = wz
                 self._publish_slope_cmd(vx, wz)
@@ -1539,38 +1602,43 @@ class CoquiSurveyNode(Node):
         st = tracker.triangulate()
         est = st['pos']
         p = self.pose()
-        kind = sp.classify_height(est[2], p[2], self.cfg['elevated_threshold_m'])
+        kind = sp.classify_frog_height(est[2], self.ground_z(est[0], est[1]), p[2], self.cfg['elevated_threshold_m'])
         self.set_state('VANTAGE', est=[round(v, 2) for v in est], height=kind)
         vantage, vantage_los, failed_v, staged = 'not reached', False, [], False
+        v_max_cost = int(self.cfg.get('vantage_max_cost', self.cfg['lethal_cost']))
         for attempt in range(4):
             self._check_safety_abort()
             p = self.pose()
             grid = self.grid()
+            kind = sp.classify_frog_height(est[2], self.ground_z(est[0], est[1]), p[2], self.cfg['elevated_threshold_m'])
             cands = sp.vantage_candidates(est, (p[0], p[1]), kind, grid, self.cfg,
-                                          allow_unknown=False, known=self.known)
+                                          allow_unknown=False, known=self.known, max_cost=v_max_cost)
             cands = [c for c in cands if all(math.hypot(c[1][0] - f[0], c[1][1] - f[1]) > 0.5 for f in failed_v)]
             if not cands and not staged:
-                # nothing around the frog has been seen yet: get within ~3 m so the sensors map it first
+                # nothing around the frog has been seen yet: approach to the closest already-seen safe ground first
                 staged = True
-                d = math.hypot(p[0] - est[0], p[1] - est[1])
-                if d > self.cfg['standoff_ground_m'] + 1.6:
-                    r = self.cfg['standoff_ground_m'] + 1.5
-                    sx, sy = est[0] + r * (p[0] - est[0]) / d, est[1] + r * (p[1] - est[1]) / d
-                    snap = grid.nearest_free(
-                        sx, sy, self.cfg['clearance_m'], self.cfg['lethal_cost'], 1.0, allow_unknown=False
-                    ) if grid is not None else (sx, sy)
-                    if snap is not None and not sp.in_frog_keepout(snap, self.known, self.cfg['frog_keepout_m']):
-                        self.set_state('VANTAGE', step='staging', goal=[round(snap[0], 2), round(snap[1], 2)])
-                        self.navigate(snap[0], snap[1], math.atan2(est[1] - snap[1], est[0] - snap[0]), 'staging')
+                snap = sp.safe_staging_point(
+                    (p[0], p[1]), (est[0], est[1]), grid, self.cfg,
+                    known=self.known, min_standoff=self.cfg['standoff_ground_m'] + 1.4)
+                if snap is not None:
+                    self.set_state('VANTAGE', step='staging', goal=[round(snap[0], 2), round(snap[1], 2)])
+                    self.navigate(snap[0], snap[1], math.atan2(est[1] - snap[1], est[0] - snap[0]), 'staging')
                 self.sleep(2.0)
                 continue
-            if not cands:
-                cands = sp.vantage_candidates(est, (p[0], p[1]), kind, grid, self.cfg,
-                                              allow_unknown=True, known=self.known)
-                cands = [c for c in cands
-                         if all(math.hypot(c[1][0] - f[0], c[1][1] - f[1]) > 0.5 for f in failed_v)]
             pts = [(v[0], v[1], v[2], los, r) for _, v, r, los in cands]
             (goal, L) = self.best_reachable(pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'])
+            if goal is None:
+                # Frog sits on an unreachable mid-cliff / deep thicket: widen search to safe known-free stand-off
+                # on the nearest trail/ridge (`allow_unknown=False`, never diving blindly into unseen `-1` cliff!)
+                fb_radii = self.cfg.get('vantage_fallback_radii_m', [3.0, 4.5, 6.0, 8.0])
+                fb_cands = sp.vantage_candidates(
+                    est, (p[0], p[1]), kind, grid, self.cfg,
+                    allow_unknown=False, known=self.known, extra_radii=fb_radii, max_cost=v_max_cost)
+                fb_cands = [c for c in fb_cands
+                            if all(math.hypot(c[1][0] - f[0], c[1][1] - f[1]) > 0.5 for f in failed_v)]
+                fb_pts = [(v[0], v[1], v[2], los, r) for _, v, r, los in fb_cands]
+                (goal, L) = self.best_reachable(
+                    fb_pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'])
             if goal is None:
                 self.dump_costmap('vantage_unreachable')
                 break
@@ -1591,6 +1659,30 @@ class CoquiSurveyNode(Node):
             heard = self.listen_at_viewpoint(tracker, self.cfg['vantage_confirm_sec'], enough=2)
             if heard:
                 shot = self.photograph(tracker, vantage)
+        if (not shot['found'] and shot.get('kind') == 'elevated'
+                and vantage.startswith('reached') and heard):
+            # Elevated frog (bark perch or tabletop) confirmed acoustically right here, yet occluded from
+            # this azimuth by the trunk or near lip: step around to the opposite side once for a clear photo.
+            p_cur = self.pose()
+            est_ref = tracker.triangulate()['pos']
+            alt_cands = sp.alternate_side_vantages(
+                est_ref, (p_cur[0], p_cur[1]), 'elevated', self.grid(), self.cfg,
+                known=self.known, max_cost=v_max_cost)
+            alt_cands = [c for c in alt_cands
+                         if all(math.hypot(c[1][0] - f[0], c[1][1] - f[1]) > 0.5 for f in failed_v)]
+            alt_pts = [(v[0], v[1], v[2], los, r) for _, v, r, los in alt_cands]
+            alt_goal, alt_L = self.best_reachable(
+                alt_pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'])
+            if alt_goal is not None:
+                self.set_state('VANTAGE', step='alt_side', goal=[round(alt_goal[0], 2), round(alt_goal[1], 2)],
+                               path_m=round(alt_L, 1))
+                if self.navigate(alt_goal[0], alt_goal[1], alt_goal[2], 'viewpoint alt-side') == 'SUCCEEDED':
+                    self.wait_still()
+                    alt_los = bool(alt_goal[3])
+                    alt_vantage = 'reached' + ('' if alt_los else ' (no clear line of sight on costmap)')
+                    shot2 = self.photograph(tracker, alt_vantage)
+                    if shot2['found']:
+                        shot, vantage, vantage_los = shot2, alt_vantage, alt_los
         return self.record(tracker, shot, vantage, vantage_los, None if heard is None else heard > 0, steps, hunt_s)
 
     def wait_still(self):
@@ -1631,8 +1723,7 @@ class CoquiSurveyNode(Node):
         est = tri['pos']
         p = self.pose()
         g = self.ground_z(est[0], est[1])
-        base = p[2] if g is None else g
-        kind = sp.classify_height(est[2], base, self.cfg['elevated_threshold_m'])
+        kind = sp.classify_frog_height(est[2], g, p[2], self.cfg['elevated_threshold_m'])
         z = est[2] if kind == 'elevated' or g is None else g + 0.05
         return float(est[0]), float(est[1]), float(z), kind
 
@@ -1715,7 +1806,7 @@ class CoquiSurveyNode(Node):
         st = tracker.triangulate()
         p = self.pose()
         accept, accept_reason = sp.should_accept_record(st, found, vantage, vantage_los, self.grid(), self.cfg,
-                                                        heard_near=heard_near)
+                                                        heard_near=heard_near, height_class=kind)
         if not accept:
             self.get_logger().warn(
                 f'Rejecting unconfirmed frog fix at {[round(float(v), 2) for v in est]} '

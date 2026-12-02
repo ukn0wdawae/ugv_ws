@@ -275,7 +275,8 @@ def setup(context):
         raise RuntimeError(f'localization must be lidar, ekf, slam, or perfect, not {loc!r}')
 
     trav_share = get_package_share_directory('ugv_traversability')
-    trav_yaml = lc('traversability_params').strip() or os.path.join(trav_share, 'config', 'traversability.yaml')
+    trav_base = lc('traversability_params').strip() or os.path.join(trav_share, 'config', 'traversability.yaml')
+    trav_yaml, _ = merged_file(trav_base, profile.get('traversability', {}), 'trav', use_sim_time_bool)
     trav_args = {'use_sim_time': use_sim_time_str, 'rviz': 'false', 'traversability_params': trav_yaml}
     acts.append(IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(

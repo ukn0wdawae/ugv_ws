@@ -34,8 +34,11 @@ coqui_survey:
     traversability_grid_topic: /terrain_traversability/grid
     odom_topic: /odom
     lethal_cost: 65               # >= this is treated as not drivable for goal selection
+    frontier_max_cost: 55         # keep frontier goals on gentle (<~16.5 deg) ground away from cliff lips
+    vantage_max_cost: 55          # keep camera stand-off goals on gentle ground away from steep embankments
+    max_unknown_path_m: 1.2       # reject NavfnPlanner shortcuts cutting across >1.2 m of unmapped (-1) voids
     clearance_m: 0.18             # robot half-diagonal ~0.17 m + margin (generalizes to tighter paths)
-    terrain_cost_weight: 0.08     # penalize steep-slope vantages/frontiers so easy low-slope ground wins
+    terrain_cost_weight: 0.15     # penalize steep-slope vantages/frontiers so easy low-slope ground wins
     path_slope_weight: 3.0        # weight Nav2 path cost by cell slope cost when ranking reachable goals
     # --- detection / two-tier acoustic tracking & triangulation
     min_detection_snr_db: 7.0     # quieter than this over the noise floor is not a call
@@ -108,6 +111,7 @@ coqui_survey:
     elevated_threshold_m: 0.8     # estimate this far above the robot's ground = perched frog
     vantage_angles: 16
     vantage_extra_radii_m: [0.0, 0.5, 1.0, 2.0]
+    vantage_fallback_radii_m: [3.0, 4.5, 6.0, 8.0]  # safe known-free ridge/trail stand-off for mid-cliff/thicket frogs
     los_skip_end_m: 0.5
     los_cost: 99                  # only real obstacles block the view, not the inflated cost around them
     no_los_penalty: 10.0
@@ -159,6 +163,13 @@ coqui_survey:
     slope_descent_allow_unknown: false  # never descend blindly into unseen ground / drop-offs
     slope_descent_max_sec: 35.0
     slope_descent_max_dist_m: 6.0
+    slope_retrace_enabled: true   # trace straight back onto plateau when cresting downhill over a hill lip
+    slope_retrace_max_dist_m: 3.0
+    slope_retrace_min_drop_m: 0.06
+    slope_retrace_max_angle_deg: 55.0
+    slope_retrace_speed: 0.18
+    slope_retrace_max_wz: 0.45
+    slope_retrace_max_sec: 12.0
     fall_drop_m: 1.5              # abort on >= 1.5 m vertical drop within fall_window_sec
     fall_window_sec: 4.0
     fall_vz_mps: 1.2              # abort on sustained downward speed >= 1.2 m/s

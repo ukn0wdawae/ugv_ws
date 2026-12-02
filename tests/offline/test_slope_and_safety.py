@@ -158,3 +158,31 @@ def test_bush_slope_closed_loop_descent_weaves_boulders_safely(init_yaw_deg):
             min_clr = min(min_clr, math.hypot(x - bx, y - by) - br)
     assert reached_flat
     assert min_clr > 0.14
+
+
+def test_nov26_ridge_lip_retraces_backward_instead_of_sliding_down_cliff(survey_cfg):
+    """Regression for 2026-11-26 hill abort at (38.95, 1.38): when the rover crests downhill off
+    a flat ridge (`last_flat_pose`) onto a >25 deg slope above an unmapped (-1) drop-off, recovery
+    must reverse straight back onto `last_flat_pose` rather than driving downhill into the cliff."""
+    cfg = survey_cfg['coqui_survey']['ros__parameters']
+    assert cfg.get('slope_retrace_enabled', False) is True
+    g = _make_grid(size=12.0, origin=(-6.0, -6.0), fill=0)
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    g.data[X > 1.4] = -1  # unseen cliff ahead
+
+    last_flat = (0.0, 0.0, 13.06, 0.0)
+    rx, ry, rz, ryaw = 1.10, 0.12, 12.68, -0.15
+    sinfo = sr.imu_slope_info(*_rpy_to_quat(0.0, math.radians(31.0), ryaw))
+    do_ret, sign = sr.should_retrace_uphill((rx, ry, rz, ryaw), last_flat, sinfo, cfg=cfg)
+    assert do_ret is True and sign == -1
+
+    for _ in range(90):
+        vx, wz, s, dbg = sr.choose_retrace_cmd((rx, ry, ryaw), last_flat[:2], sinfo, obs_grid=g, cfg=cfg)
+        if dbg.get('reached'):
+            break
+        assert not dbg['blocked'] and s == -1 and vx < 0.0
+        rx += vx * math.cos(ryaw) * 0.1
+        ry += vx * math.sin(ryaw) * 0.1
+        ryaw = sp.wrap(ryaw + wz * 0.1)
+    assert math.hypot(rx - last_flat[0], ry - last_flat[1]) <= 0.22

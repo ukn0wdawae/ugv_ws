@@ -202,14 +202,18 @@ class RollingElevationMap:
 
 
 class RollingCostGrid:
-    """Coarse persistent rolling cost grid (int8, -1 unknown, 0..max_cost) for Nav2 global_costmap.
+    """Coarse persistent rolling cost grid (int8, -1 unknown, 0..max_cost or 100) for Nav2 global_costmap.
 
-    Accumulates continuous non-lethal slope/roughness costs across a wide area (e.g. 110 m @ 0.20 m)
-    so Nav2's global planner prefers low-slope flat trails over steep hillsides without ever painting
-    un-clearable lethal cells (lethal obstacles remain owned by Nav2's obstacle_layer).
+    Accumulates continuous slope/roughness costs across a wide area (e.g. 110 m @ 0.20 m) so Nav2's
+    global planner prefers low-slope flat trails over steep hillsides. Single-scan observations are
+    capped at `max_cost` (90, non-lethal) to reject transient flicker, while persistently confirmed
+    lethal slopes/drop-offs (`lethal_mask` seen >= `lethal_confirm_hits` updates) graduate to 100 so
+    NavfnPlanner routes around cliffs instead of planning straight across them; re-observing moderate
+    terrain automatically clears `lethal_hits` back below `max_cost`.
     """
 
-    def __init__(self, length=110.0, resolution=0.20, recenter_dist=5.0, alpha=0.5, max_cost=90):
+    def __init__(self, length=110.0, resolution=0.20, recenter_dist=5.0, alpha=0.5, max_cost=90,
+                 lethal_confirm_hits=4):
         self.res = float(resolution)
         self.n = int(round(length / resolution))
         if self.n % 2:
@@ -217,7 +221,9 @@ class RollingCostGrid:
         self.recenter_dist = float(recenter_dist)
         self.alpha = float(alpha)
         self.max_cost = int(np.clip(max_cost, 1, 95))
+        self.lethal_confirm_hits = max(0, int(lethal_confirm_hits))
         self.data = np.full((self.n, self.n), -1, dtype=np.int8)
+        self.lethal_hits = np.zeros((self.n, self.n), dtype=np.uint8)
         self.origin = None
 
     @property
@@ -239,13 +245,17 @@ class RollingCostGrid:
         dx, dy = int(d[0]), int(d[1])
         n = self.n
         out = np.full((n, n), -1, dtype=np.int8)
+        out_hits = np.zeros((n, n), dtype=np.uint8)
         if abs(dx) < n and abs(dy) < n:
-            out[max(0, -dy):n - max(0, dy), max(0, -dx):n - max(0, dx)] = \
-                self.data[max(0, dy):n - max(0, -dy), max(0, dx):n - max(0, -dx)]
+            sl_dst = (slice(max(0, -dy), n - max(0, dy)), slice(max(0, -dx), n - max(0, dx)))
+            sl_src = (slice(max(0, dy), n - max(0, -dy)), slice(max(0, dx), n - max(0, -dx)))
+            out[sl_dst] = self.data[sl_src]
+            out_hits[sl_dst] = self.lethal_hits[sl_src]
         self.data = out
+        self.lethal_hits = out_hits
         self.origin = self.origin + d * self.res
 
-    def update_from_local(self, X, Y, local_cost):
+    def update_from_local(self, X, Y, local_cost, lethal_mask=None):
         """Fuse known cells of a local cost grid into the coarse persistent cost grid."""
         if self.origin is None:
             return 0
@@ -255,6 +265,7 @@ class RollingCostGrid:
         xs = X[known]
         ys = Y[known]
         vals = np.clip(local_cost[known].astype(np.float32), 0.0, float(self.max_cost))
+        l_vals = lethal_mask[known].astype(np.float32) if lethal_mask is not None else None
         ix = np.floor((xs - self.origin[0]) / self.res).astype(np.int64)
         iy = np.floor((ys - self.origin[1]) / self.res).astype(np.int64)
         ok = (ix >= 0) & (iy >= 0) & (ix < self.n) & (iy < self.n)
@@ -267,10 +278,40 @@ class RollingCostGrid:
         cnts = np.bincount(inv)
         mean_v = sums / np.maximum(cnts, 1)
         dv = self.data.ravel()
+        hv = self.lethal_hits.ravel()
         cur = dv[uniq]
-        blended = np.where(cur >= 0, cur.astype(np.float32) + self.alpha * (mean_v - cur.astype(np.float32)), mean_v)
-        dv[uniq] = np.clip(np.round(blended), 0, self.max_cost).astype(np.int8)
+        # When previously graduated to 100, blend from max_cost once non-lethal ground is observed
+        cur_base = np.minimum(cur.astype(np.float32), float(self.max_cost))
+        blended = np.where(cur >= 0, cur_base + self.alpha * (mean_v - cur_base), mean_v)
+        out_cost = np.clip(np.round(blended), 0, self.max_cost).astype(np.int8)
+
+        if self.lethal_confirm_hits > 0:
+            clear_m = mean_v < max(float(self.max_cost) - 10.0, 50.0)
+            hits_u = hv[uniq].astype(np.int32)
+            hits_u = np.where(clear_m, 0, hits_u)
+            if l_vals is not None:
+                l_frac = np.bincount(inv, weights=l_vals[ok]) / np.maximum(cnts, 1)
+                hits_u = np.where(l_frac >= 0.5, np.minimum(hits_u + 1, 255), hits_u)
+            hv[uniq] = hits_u.astype(np.uint8)
+            out_cost = np.where(hv[uniq] >= self.lethal_confirm_hits, np.int8(100), out_cost)
+
+        dv[uniq] = out_cost
         return len(uniq)
+
+
+def anchor_height_step(z_map, zr, max_step=0.02, gain=0.25, max_mismatch=3.0):
+    """Compute bounded per-scan height-anchor correction `dz` toward surrounding ground `z_map`.
+
+    Unlike a hard `< 0.20 m` gate (which permanently unhooks `z_fix` if a steep slip or map
+    expiry creates a >= 20 cm offset), this smoothly reconverges up to `max_mismatch` while
+    clamping each scan update to `+-max_step` so adjacent scans never form an artificial step.
+    """
+    if z_map is None or not np.isfinite(z_map) or not np.isfinite(zr):
+        return 0.0
+    err = float(z_map) - float(zr)
+    if abs(err) >= float(max_mismatch):
+        return 0.0
+    return float(np.clip(float(gain) * err, -float(max_step), float(max_step)))
 
 
 def height_shift(T_fr, T_tf, odom_2d):

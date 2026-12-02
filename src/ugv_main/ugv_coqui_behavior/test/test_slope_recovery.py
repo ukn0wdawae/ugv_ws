@@ -211,3 +211,63 @@ def test_rollover_guard_catches_side_hill_and_steep_climb_without_false_trigger(
             break
     assert hit == 'rollover_guard'
     assert t - 5.0 < 1.0
+
+
+def test_downhill_crest_triggers_reverse_retrace_to_plateau_instead_of_cliff_descent():
+    """Replay Nov 26 hill stall at (38.67, 2.74): robot drove nose-first off a flat plateau
+    `last_flat = (38.0, 3.8, 13.06)` onto a 28 deg downhill lip with an unmapped (-1) cliff ahead.
+    Provenance-aware recovery must trace straight backward onto the flat plateau without spinning."""
+    g = make_grid(size=20.0, origin=(30.0, -5.0), res=0.05)
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+    g.data[Y < 2.3] = -1  # unseen cliff drop-off ahead
+
+    last_flat = (38.0, 3.8, 13.06, math.radians(-58.0))
+    # Robot crested 1.25 m SE onto 28 deg nose-down slope with slight 12 deg yaw offset
+    x, y, z, yaw = 38.67, 2.74, 12.60, math.radians(-46.0)
+    sinfo = sr.imu_slope_info(*rpy_to_quat(math.radians(4.0), math.radians(28.0), yaw))
+
+    do_retrace, r_sign = sr.should_retrace_uphill((x, y, z, yaw), last_flat, sinfo)
+    assert do_retrace is True and r_sign == -1
+
+    dt = 0.1
+    reached = False
+    min_y = y
+    for _ in range(100):
+        vx, wz, sign, dbg = sr.choose_retrace_cmd((x, y, yaw), last_flat[:2], sinfo, obs_grid=g)
+        if dbg.get('reached'):
+            reached = True
+            break
+        assert not dbg['blocked']
+        assert sign == -1 and vx < -0.09  # reversing steadily uphill, never spinning in place
+        assert abs(wz) <= 0.46
+        x += vx * math.cos(yaw) * dt
+        y += vx * math.sin(yaw) * dt
+        yaw = sp.wrap(yaw + wz * dt)
+        min_y = min(min_y, y)
+
+    assert reached, f'failed to retrace back to plateau; ended at ({x:.2f}, {y:.2f})'
+    assert math.hypot(x - last_flat[0], y - last_flat[1]) <= 0.22
+    assert min_y >= 2.70, 'drove deeper down the cliff instead of tracing backward!'
+
+
+def test_uphill_climb_entry_does_not_retrace_uphill_and_blocks_boulder_on_retrace():
+    """1) Entering a slope going UPHILL from a lower trail (`z_robot > z_last_flat`) must NOT
+    trigger uphill retrace — normal downhill `choose_descent_cmd` already returns to the trail.
+    2) If a boulder sits on the retrace path or roll exceeds safety margin, `choose_retrace_cmd` blocks."""
+    last_flat_low = (0.0, 0.0, 2.50, math.pi / 2)
+    # Robot climbed north to y=1.2, z=2.95 (nose pitched UP -25 deg -> downhill is -X behind it)
+    s_up = sr.imu_slope_info(*rpy_to_quat(0.0, math.radians(-25.0), math.pi / 2))
+    do_ret, _ = sr.should_retrace_uphill((0.0, 1.2, 2.95, math.pi / 2), last_flat_low, s_up)
+    assert do_ret is False
+
+    # Obstacle blocking reverse retrace path -> cleanly reports blocked=True
+    g = make_grid(size=10.0, origin=(-5.0, -5.0), res=0.05)
+    add_boulder(g, -0.35, 0.0, 0.20)
+    s_down = sr.imu_slope_info(*rpy_to_quat(0.0, math.radians(28.0), 0.0))
+    vx, wz, _, dbg = sr.choose_retrace_cmd((0.0, 0.0, 0.0), (-1.2, 0.0), s_down, obs_grid=g)
+    assert dbg['blocked'] is True and vx == 0.0
+
+    # Excessive side-hill roll -> refuses uphill retrace
+    s_roll = sr.imu_slope_info(*rpy_to_quat(math.radians(27.0), math.radians(15.0), 0.0))
+    assert sr.should_retrace_uphill((0.0, 0.0, 9.5, 0.0), (-1.0, 0.0, 10.0), s_roll)[0] is False

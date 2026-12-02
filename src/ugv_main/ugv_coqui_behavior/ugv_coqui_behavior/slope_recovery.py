@@ -44,6 +44,14 @@ SLOPE_DEFAULTS = {
     'slope_descent_allow_unknown': False,  # never blindly drive downhill into unseen ground / drop-offs
     'slope_descent_max_sec': 35.0,      # safety time cap for one controlled descent
     'slope_descent_max_dist_m': 6.0,    # safety distance cap for one controlled descent
+    # Provenance-aware uphill reverse-retrace when cresting downhill off a plateau/ridge lip
+    'slope_retrace_enabled': True,
+    'slope_retrace_max_dist_m': 3.0,    # max XY distance back to last flat pose to attempt uphill retrace
+    'slope_retrace_min_drop_m': 0.06,   # altitude drop from last flat pose confirming downhill crest entry
+    'slope_retrace_max_angle_deg': 55.0,  # max angle from nose/tail to last flat pose (never spin on slope!)
+    'slope_retrace_speed': 0.18,        # m/s steady straight-back retrace speed
+    'slope_retrace_max_wz': 0.45,       # rad/s gentle tracking correction while retracing
+    'slope_retrace_max_sec': 12.0,      # fall back to downhill descent if retrace does not reach flat in time
     # Continuous mission-wide safety monitor (fall, capsize, tumble, stale sensors)
     'fall_drop_m': 1.5,                 # vertical drop inside fall_window_sec that triggers fall abort
     'fall_window_sec': 4.0,
@@ -537,3 +545,116 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
         return alt_rev_skirt[1], alt_rev_skirt[2], alt_rev_skirt[3], alt_rev_skirt[4]
 
     return 0.0, 0.0, primary, {'blocked': True, 'clear_dist': 0.0, 'down_align': 0.0, 'cross_slope': True}
+
+
+def should_retrace_uphill(robot_xyz_yaw, last_flat_xyz, slope_info, cfg=None):
+    """Decide whether the robot entered a steep slope by cresting DOWNHILL off safe flat ground
+    and can safely trace straight back along its entry tracks (`drive_sign` in {-1, +1}) onto
+    `last_flat_xyz` instead of tobogganing further down an unmapped cliff.
+
+    Returns `(do_retrace: bool, drive_sign: int)`.
+    """
+    c = dict(SLOPE_DEFAULTS)
+    if cfg:
+        for k in SLOPE_DEFAULTS:
+            if k in cfg:
+                c[k] = cfg[k]
+    if not c.get('slope_retrace_enabled', True) or robot_xyz_yaw is None or last_flat_xyz is None or slope_info is None:
+        return False, 0
+
+    rx, ry, rz, ryaw = (float(robot_xyz_yaw[0]), float(robot_xyz_yaw[1]),
+                        float(robot_xyz_yaw[2]), float(robot_xyz_yaw[3]))
+    fx, fy, fz = float(last_flat_xyz[0]), float(last_flat_xyz[1]), float(last_flat_xyz[2])
+    dx_m, dy_m = fx - rx, fy - ry
+    dist = math.hypot(dx_m, dy_m)
+    if dist < 0.15 or dist > float(c['slope_retrace_max_dist_m']):
+        return False, 0
+
+    # Avoid side-hilling if already rolled near the rollover limit
+    if abs(float(slope_info.get('roll_deg', 0.0))) >= float(c['slope_rollover_roll_deg']) + 3.0:
+        return False, 0
+
+    cy, sy = math.cos(ryaw), math.sin(ryaw)
+    ux_b = (cy * dx_m + sy * dy_m) / dist
+    uy_b = (-sy * dx_m + cy * dy_m) / dist
+
+    # IMU uphill unit vector in body frame is (-down_x, -down_y)
+    dx_down = float(slope_info.get('down_x', 0.0))
+    dy_down = float(slope_info.get('down_y', 0.0))
+    uphill_align = ux_b * (-dx_down) + uy_b * (-dy_down)
+    dz_drop = fz - rz
+    min_drop = float(c['slope_retrace_min_drop_m'])
+
+    # Must have come from uphill: last_flat_xyz lies uphill of current pose AND robot has not climbed above it
+    if uphill_align < 0.35 or dz_drop < -0.04:
+        return False, 0
+    if dz_drop < min_drop and uphill_align < 0.55:
+        return False, 0
+
+    # Choose the chassis end already pointing toward last_flat_xyz (never spin 180 deg on a steep slope!)
+    if ux_b <= 0.0:
+        drive_sign = -1
+        end_err = abs(math.atan2(uy_b, -ux_b))
+    else:
+        drive_sign = +1
+        end_err = abs(math.atan2(uy_b, ux_b))
+    if math.degrees(end_err) > float(c['slope_retrace_max_angle_deg']):
+        return False, 0
+
+    return True, drive_sign
+
+
+def choose_retrace_cmd(robot_xy_yaw, target_xy, slope_info, obs_grid=None, cfg=None, robot_obs_xy_yaw=None):
+    """Compute a slow, non-spinning `(vx, wz)` command to trace straight back onto `target_xy`
+    (`last_flat_pose`), checking physical obstacles in `obs_grid` along the retrace arc.
+
+    Returns `(vx, wz, drive_sign, debug_dict)`.
+    """
+    c = dict(SLOPE_DEFAULTS)
+    if cfg:
+        for k in SLOPE_DEFAULTS:
+            if k in cfg:
+                c[k] = cfg[k]
+
+    rx, ry, ryaw = float(robot_xy_yaw[0]), float(robot_xy_yaw[1]), float(robot_xy_yaw[2])
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    dx_m, dy_m = tx - rx, ty - ry
+    dist = math.hypot(dx_m, dy_m)
+    if dist <= 0.20:
+        return 0.0, 0.0, 0, {'reached': True, 'blocked': False, 'dist': round(dist, 2)}
+
+    if slope_info is not None and abs(float(slope_info.get('roll_deg', 0.0))) >= float(c['slope_rollover_roll_deg']) + 3.0:
+        return 0.0, 0.0, 0, {'reached': False, 'blocked': True, 'reason': 'excess_roll'}
+
+    cy, sy = math.cos(ryaw), math.sin(ryaw)
+    bx = cy * dx_m + sy * dy_m
+    by = -sy * dx_m + cy * dy_m
+    drive_sign = -1 if bx <= 0.0 else +1
+    alpha = math.atan2(by, -bx) if drive_sign < 0 else math.atan2(by, bx)
+    if math.degrees(abs(alpha)) > float(c['slope_retrace_max_angle_deg']) + 15.0:
+        return 0.0, 0.0, drive_sign, {'reached': False, 'blocked': True, 'reason': 'misaligned'}
+
+    speed = float(c['slope_retrace_speed'])
+    if dist < 0.50:
+        speed = max(0.10, speed * (dist / 0.50))
+    wz_max = float(c['slope_retrace_max_wz'])
+    # Differential-drive steering: when reversing (drive_sign=-1) toward +Y (alpha>0), wz must be < 0
+    wz = float(np.clip(drive_sign * 1.4 * alpha, -wz_max, wz_max))
+    vx = drive_sign * speed
+
+    if obs_grid is not None:
+        ox, oy, oyaw = robot_obs_xy_yaw if robot_obs_xy_yaw is not None else (rx, ry, ryaw)
+        ocy, osy = math.cos(oyaw), math.sin(oyaw)
+        r_obs = float(c['slope_descent_clearance_m'])
+        lethal = int(c['slope_descent_lethal_cost'])
+        check_max = min(dist, 0.55)
+        for s in np.arange(0.15, check_max + 1e-6, 0.15):
+            px_b, py_b = _arc_point(vx, wz, float(s))
+            wx = ox + ocy * px_b - osy * py_b
+            wy = oy + osy * px_b + ocy * py_b
+            # Check known physical obstacles (>= lethal); our own entry track may lie behind the front depth cone
+            if _disc_max_cost(obs_grid, wx, wy, r_obs) >= lethal:
+                return 0.0, 0.0, drive_sign, {'reached': False, 'blocked': True, 'reason': 'obstacle'}
+
+    return vx, wz, drive_sign, {'reached': False, 'blocked': False, 'dist': round(dist, 2),
+                                'angle_deg': round(math.degrees(alpha), 1)}

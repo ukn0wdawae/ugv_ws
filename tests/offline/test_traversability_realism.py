@@ -211,3 +211,28 @@ def test_sparse_frontier_rim_on_steep_slope_never_defaults_to_free_green(trav_cf
     # Dense interior of the 26 deg slope is strictly lethal (100)
     dense = (X > -1.0) & (X < 0.0) & (np.abs(Y) < 1.0)
     assert (cost[dense] == 100).all()
+
+
+def test_deep_downhill_points_retained_and_persistent_cliff_graduates_in_global_grid(trav_cfg):
+    """Regression (2026-11-26 hill drop-off):
+    1) `max_depth_below_robot` must be >= 10 m so lower-hillside/valley returns > 2 m below the rover
+       are kept rather than silently dropped into `-1` unknown.
+    2) `RollingCostGrid` keeps single-scan noise <= 90, promotes confirmed steep slopes/drop-offs to
+       100 after `global_lethal_confirm_hits` updates, and self-clears if later seen flat."""
+    p, rp = _params_from_yaml(trav_cfg)
+    assert float(rp['max_depth_below_robot']) >= 10.0
+    confirm_n = int(rp.get('global_lethal_confirm_hits', 4))
+    assert 2 <= confirm_n <= 8
+
+    g = RollingCostGrid(length=40.0, resolution=0.20, recenter_dist=5.0, alpha=0.5,
+                        max_cost=int(rp.get('global_max_cost', 90)), lethal_confirm_hits=confirm_n)
+    g.move_to(0.0, 0.0)
+    x = np.linspace(-2.0, 2.0, 81)
+    X, Y = np.meshgrid(x, x)
+    terr = np.where(X > 0.5, 90, 0).astype(np.int8)
+    lmask = X > 0.5
+    g.update_from_local(X, Y, terr, lethal_mask=lmask)
+    assert int(g.data.max()) <= 90  # single scan never locks lethal
+    for _ in range(confirm_n - 1):
+        g.update_from_local(X, Y, terr, lethal_mask=lmask)
+    assert int(g.data.max()) == 100

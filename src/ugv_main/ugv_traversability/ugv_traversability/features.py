@@ -33,6 +33,12 @@ class TraversabilityParams:
     roughness_safe: float = 0.010     # m  (std of plane residual)
     roughness_critical: float = 0.030
 
+    # Negative-obstacle / downhill drop-off & convex-rollover detection
+    dropoff_min_depth: float = 0.12       # minimum height drop across an occluded gap to flag a drop-off (m)
+    dropoff_max_range: float = 4.5        # max sensor radius for radial gap-bridging drop checks (m)
+    convex_horizon_range: float = 1.8     # near-field radius where convex downhill occlusion rims are extrapolated (m)
+    convex_min_slope_deg: float = 12.0    # minimum inward downhill radial slope before extrapolating convex rollover
+
     weights: dict = field(default_factory=lambda: {'slope': 1.0, 'step': 1.0, 'roughness': 1.0})
 
 
@@ -213,18 +219,159 @@ def _norm(v, safe, crit):
     return np.clip((v - safe) / max(crit - safe, 1e-9), 0.0, 1.0)
 
 
-def compute_traversability(h, p: TraversabilityParams):
+def detect_dropoffs(h, p: TraversabilityParams, ok, slope, gx, gy, step, sensor_xy=None, X=None, Y=None):
+    """Detect negative obstacles (ditches, ledges, cliffs) and convex downhill rollovers.
+
+    Uses two physics-grounded geometric invariants that do not false-trigger on flat-ground
+    lidar ring gaps or positive-obstacle (tree/boulder) shadows:
+      1. Mean-Value-Theorem gap drop: along each polar azimuth ray outward from `sensor_xy`,
+         if smooth ground (`ok` and `step < step_critical`) at `r1` is followed across an
+         occluded gap by a lower return at `r2 > r1` with `z1 - z2 >= dropoff_min_depth` and
+         `(z1 - z2) / (r2 - r1) >= tan(slope_critical_deg)`, the terrain between `r1` and `r2`
+         must exceed `slope_critical_deg`, so the lip at `r1` is marked `dropoff_lethal`.
+      2. Near-field convex rollover extrapolation: when smooth ground within `convex_horizon_range`
+         curves downward (`radial_slope >= convex_min_slope_deg` and increasing outward) right into
+         an outward `NaN` self-occlusion shadow, extrapolate the radial slope across `plane_radius`
+         so the half-occluded `7x7` plane window does not underestimate slope at the crest lip.
+
+    Returns `(dropoff_lethal_mask, effective_slope_deg)`.
+    """
+    ny, nx = h.shape
+    res = float(p.resolution)
+    if X is None or Y is None:
+        xs = (np.arange(nx) - nx / 2.0 + 0.5) * res
+        ys = (np.arange(ny) - ny / 2.0 + 0.5) * res
+        X, Y = np.meshgrid(xs, ys)
+    sx, sy = (0.0, 0.0) if sensor_xy is None else (float(sensor_xy[0]), float(sensor_xy[1]))
+    dx = X - sx
+    dy = Y - sy
+    r = np.hypot(dx, dy)
+
+    dropoff_lethal = np.zeros(h.shape, dtype=bool)
+    cliff_lethal = np.zeros(h.shape, dtype=bool)
+    eff_slope = slope.copy()
+    valid_h = np.isfinite(h)
+    smooth_ground = valid_h & ok & (np.nan_to_num(step, nan=0.0) < p.step_critical)
+    crit_tan = np.tan(np.radians(p.slope_critical_deg))
+    wall_deg = max(50.0, 2.0 * p.slope_critical_deg)
+    wall_tan = np.tan(np.radians(wall_deg))
+
+    # 1) Polar ray march: catch occluded cliffs/ditches where a farther beam hits lower ground
+    in_range = valid_h & (r >= 0.15) & (r <= float(p.dropoff_max_range))
+    if in_range.any() and smooth_ground.any():
+        n_az = 180
+        az_bin = np.clip(
+            np.floor((np.arctan2(dy, dx) + np.pi) * (n_az / (2.0 * np.pi))).astype(np.int32),
+            0, n_az - 1,
+        )
+        iy_all, ix_all = np.nonzero(in_range)
+        b_all = az_bin[iy_all, ix_all]
+        r_all = r[iy_all, ix_all]
+        z_all = h[iy_all, ix_all]
+        sg_all = smooth_ground[iy_all, ix_all]
+
+        order = np.lexsort((r_all, b_all))
+        iy_s = iy_all[order]
+        ix_s = ix_all[order]
+        b_s = b_all[order]
+        r_s = r_all[order]
+        z_s = z_all[order]
+        sg_s = sg_all[order]
+
+        _, bin_starts = np.unique(b_s, return_index=True)
+        bin_ends = np.append(bin_starts[1:], len(b_s))
+        min_drop = float(p.dropoff_min_depth)
+        min_gap = 1.5 * res
+
+        for s_idx, e_idx in zip(bin_starts, bin_ends):
+            if e_idx - s_idx < 2:
+                continue
+            anch_k = -1
+            anch_r = 0.0
+            anch_z = 0.0
+            for k in range(s_idx, e_idx):
+                rk = float(r_s[k])
+                zk = float(z_s[k])
+                if anch_k >= 0:
+                    dr = rk - anch_r
+                    dz = anch_z - zk
+                    if dr >= min_gap and dz >= min_drop and (dz / dr) >= crit_tan:
+                        dropoff_lethal[iy_s[anch_k], ix_s[anch_k]] = True
+                        is_cliff = (dz / dr) >= wall_tan
+                        if is_cliff:
+                            cliff_lethal[iy_s[anch_k], ix_s[anch_k]] = True
+                        if dr <= 0.60:
+                            dropoff_lethal[iy_s[k], ix_s[k]] = True
+                            if is_cliff:
+                                cliff_lethal[iy_s[k], ix_s[k]] = True
+                if sg_s[k]:
+                    anch_k = k
+                    anch_r = rk
+                    anch_z = zk
+
+        if dropoff_lethal.any():
+            # Dilate 1 cell (5 cm) so a thin polar-bin lip forms a continuous barrier without gaps
+            d_mask = dropoff_lethal.copy()
+            c_mask = cliff_lethal.copy()
+            for oy in (-1, 0, 1):
+                for ox in (-1, 0, 1):
+                    if oy or ox:
+                        d_mask |= (_shift(dropoff_lethal.astype(np.float32), oy, ox, fill=0.0) > 0.5) & valid_h
+                        c_mask |= (_shift(cliff_lethal.astype(np.float32), oy, ox, fill=0.0) > 0.5) & valid_h
+            dropoff_lethal = d_mask
+            cliff_lethal = c_mask
+
+    # 2) Near-field convex downhill horizon: extrapolate downward-accelerating slope at NaN occlusion lips
+    near_rim_zone = smooth_ground & (r >= 0.25) & (r <= float(p.convex_horizon_range))
+    if near_rim_zone.any():
+        inv_r = 1.0 / np.maximum(r, 1e-6)
+        urx = dx * inv_r
+        ury = dy * inv_r
+        # Step 1-2 cells outward along radial unit vector: if NaN, cell sits at an outward occlusion horizon
+        iy_grid, ix_grid = np.indices(h.shape)
+        out1_x = np.clip(np.round(ix_grid + 1.4 * urx).astype(np.int32), 0, nx - 1)
+        out1_y = np.clip(np.round(iy_grid + 1.4 * ury).astype(np.int32), 0, ny - 1)
+        out2_x = np.clip(np.round(ix_grid + 2.6 * urx).astype(np.int32), 0, nx - 1)
+        out2_y = np.clip(np.round(iy_grid + 2.6 * ury).astype(np.int32), 0, ny - 1)
+        outward_occluded = (~valid_h[out1_y, out1_x]) & (~valid_h[out2_y, out2_x])
+
+        rim = near_rim_zone & outward_occluded & np.isfinite(gx) & np.isfinite(gy)
+        if rim.any():
+            # Positive s_rad = ground sloping DOWNHILL away from sensor
+            s_rad = -(gx * urx + gy * ury)
+            step_cells = max(2, int(round(p.plane_radius / res)))
+            in_x = np.clip(np.round(ix_grid - step_cells * urx).astype(np.int32), 0, nx - 1)
+            in_y = np.clip(np.round(iy_grid - step_cells * ury).astype(np.int32), 0, ny - 1)
+            in_ok = smooth_ground[in_y, in_x] & np.isfinite(s_rad[in_y, in_x])
+            s_in = s_rad[in_y, in_x]
+            min_s = np.tan(np.radians(p.convex_min_slope_deg))
+            convex = rim & in_ok & (s_in >= min_s) & (s_rad > s_in + 0.02)
+            if convex.any():
+                cy_i, cx_i = np.nonzero(convex)
+                ds = s_rad[cy_i, cx_i] - s_in[cy_i, cx_i]
+                # Extrapolate across the missing outward half-window (1.0 * plane_radius)
+                s_lip = s_rad[cy_i, cx_i] + ds
+                lip_deg = np.degrees(np.arctan(np.maximum(s_lip, 0.0)))
+                eff_slope[cy_i, cx_i] = np.maximum(np.nan_to_num(eff_slope[cy_i, cx_i], nan=0.0), lip_deg)
+                dropoff_lethal[cy_i, cx_i] |= (lip_deg >= p.slope_critical_deg)
+
+    return dropoff_lethal, cliff_lethal, eff_slope
+
+
+def compute_traversability(h, p: TraversabilityParams, sensor_xy=None, X=None, Y=None):
     """Return dict of layers: slope_deg, step, roughness, cost (int8, -1 unknown)."""
     a, b, zc, rough, ok = fit_planes(h, p.resolution, p.plane_radius, p.min_valid_ratio)
     slope = np.degrees(np.arctan(np.hypot(a, b)))
     gx, gy = robust_gradient(h, p.resolution, p.plane_radius)
     step = step_heights(h, p.resolution, p.step_radius, gx, gy, trim=p.step_outlier_trim)
+    dropoff_lethal, cliff_lethal, slope = detect_dropoffs(
+        h, p, ok, slope, gx, gy, step, sensor_xy=sensor_xy, X=X, Y=Y)
 
     step_lethal = np.nan_to_num(step) >= p.step_critical
-    # Require a valid plane fit (`ok`) before treating a cell as known safe ground; otherwise sparse
-    # outer lidar rings (`ok=False`, `slope=NaN`, `step < step_critical`) default `s_n` to 0.0 and
-    # paint a fake cost=0 green fringe along the frontier of steep cliffs.
-    known = np.isfinite(h) & (ok | step_lethal)
+    # Require a valid plane fit (`ok`), `step_lethal`, or `dropoff_lethal` before treating a cell as known
+    # safe ground; otherwise sparse outer lidar rings (`ok=False`, `slope=NaN`, `step < step_critical`)
+    # default `s_n` to 0.0 and paint a fake cost=0 green fringe along the frontier of steep cliffs.
+    known = np.isfinite(h) & (ok | step_lethal | dropoff_lethal)
     s_n = np.where(np.isfinite(slope), _norm(slope, p.slope_safe_deg, p.slope_critical_deg), 0.0)
     t_n = np.where(np.isfinite(step), _norm(step, p.step_safe, p.step_critical), 0.0)
     r_n = np.where(np.isfinite(rough), _norm(rough, p.roughness_safe, p.roughness_critical), 0.0)
@@ -233,17 +380,20 @@ def compute_traversability(h, p: TraversabilityParams):
                                 w.get('roughness', 1.0) * r_n])
     lethal = ((np.nan_to_num(slope) >= p.slope_critical_deg) |
               step_lethal |
+              dropoff_lethal |
               (np.nan_to_num(rough) >= p.roughness_critical))
     cost = np.round(99.0 * np.clip(danger, 0, 1)).astype(np.int16)
     cost[lethal] = 100
     cost[~known] = -1
 
-    # Non-slope geometric obstacle cost (boulders, trunks, bushes, vertical faces >= 50 deg):
-    # stays 0 on smooth steep dirt slopes and concave hill-bottom transitions so slope-descent
-    # recovery can steer around real physical obstacles without mistaking the hillside for a wall.
+    # Non-slope geometric obstacle cost (boulders, trunks, bushes, vertical faces/cliffs >= 50 deg):
+    # stays 0 on smooth steep dirt slopes (< 50 deg) and concave hill-bottom transitions so slope-descent
+    # recovery can steer around real physical obstacles without mistaking the hillside for a wall,
+    # while blocking sheer cliff ledges (`cliff_lethal`).
     wall_deg = max(50.0, 2.0 * p.slope_critical_deg)
     obs_danger = np.maximum(w.get('step', 1.0) * t_n, w.get('roughness', 1.0) * r_n)
     obs_lethal = (step_lethal |
+                  cliff_lethal |
                   (np.nan_to_num(rough) >= p.roughness_critical) |
                   (np.nan_to_num(slope) >= wall_deg))
     obstacle_cost = np.round(99.0 * np.clip(obs_danger, 0, 1)).astype(np.int16)
@@ -251,13 +401,14 @@ def compute_traversability(h, p: TraversabilityParams):
     obstacle_cost[~known] = -1
 
     # Continuous non-lethal terrain cost (slope + roughness, capped at 90) for global_costmap so
-    # Nav2's global planner strongly prefers low-slope flat trails without locking in lethal cells.
+    # Nav2's global planner strongly prefers low-slope flat trails without locking in transient noise.
     terr_danger = np.maximum(w.get('slope', 1.0) * s_n, w.get('roughness', 1.0) * r_n)
     terrain_cost = np.round(90.0 * np.clip(terr_danger, 0, 1)).astype(np.int16)
-    terrain_cost[~(np.isfinite(h) & ok)] = -1
+    terrain_cost[dropoff_lethal] = 90
+    terrain_cost[~(np.isfinite(h) & (ok | dropoff_lethal))] = -1
 
     return {
-        'slope_deg': slope, 'step': step, 'roughness': rough,
+        'slope_deg': slope, 'step': step, 'roughness': rough, 'dropoff_lethal': dropoff_lethal,
         'cost': cost.astype(np.int8), 'obstacle_cost': obstacle_cost.astype(np.int8),
         'terrain_cost': terrain_cost.astype(np.int8), 'plane_ok': ok,
     }

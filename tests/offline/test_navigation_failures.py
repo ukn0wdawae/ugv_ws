@@ -207,3 +207,93 @@ def test_hillside_red_zone_path_and_station_snap_guards(survey_cfg):
     # Once y > 3.0 is also mapped as steep cliff (cost=85), station is permanently retired as impassable
     g.data[Y > 3.0] = 85
     assert sp.is_station_impassable((0.0, 2.0), g, tight_cfg) is True
+
+
+def test_nov26_ridge_cliff_shortcut_vantage_and_tactile_hazard_regressions(ws_root, survey_cfg):
+    """Regressions for 2026-11-26 hill failure (`survey_20261126_211503_de5f`):
+    1) `path_unknown_run_m` blocks cross-cliff shortcuts across > `max_unknown_path_m` of `-1` void.
+    2) `frontier_candidates` skips steep shoulder cells (`cost >= frontier_max_cost`).
+    3) `visit_and_photograph` never calls `vantage_candidates(..., allow_unknown=True)`; uses
+       `classify_frog_height` + `vantage_fallback_radii_m` on safe known ground instead.
+    4) `apply_hazards` keeps tactile IMU-confirmed rollover spots lethal (100) after costmap clears."""
+    cfg = _cfg(survey_cfg)
+    max_unk = float(cfg['max_unknown_path_m'])
+    assert 0.5 <= max_unk <= 2.5
+
+    g = _world(size=24.0, origin=(-12.0, -12.0), res=0.1, fill=0)
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+    g.data[(Y >= 1.0) & (Y < 2.2)] = 60   # 18 deg ridge shoulder (>= frontier_max_cost=55)
+    g.data[Y >= 2.2] = -1                 # unseen cliff void north; east x > 6 is flat trail frontier
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    g.data[(X > 6.0) & (Y < 1.0)] = -1
+
+    # 1) Cross-void path rejected; along-trail path accepted
+    assert sp.path_unknown_run_m([(0.0, 0.0), (0.0, 8.0)], g) > max_unk
+    assert sp.path_unknown_run_m([(0.0, 0.0), (5.5, 0.0)], g) == 0.0
+
+    # 2) Frontiers only land on the safe flat trail (y < 1.0), never on the cost=60 ridge shoulder
+    frs = sp.frontier_candidates((0.0, 0.0), 0.0, [-11.0, 11.0, -11.0, 11.0], g, [], cfg)
+    assert frs and all(xy[1] < 1.0 for _, xy, _ in frs)
+
+    # 3) Verify coqui_survey_node never invokes blind allow_unknown=True vantage fallback
+    node_src = open(
+        os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior', 'coqui_survey_node.py'),
+        encoding='utf-8',
+    ).read()
+    vp_slice = node_src[node_src.index('def visit_and_photograph'):node_src.index('def wait_still')]
+    assert 'allow_unknown=True' not in vp_slice
+    assert 'classify_frog_height' in vp_slice
+
+    # 4) Tactile IMU hazard overlay stamps lethal disc onto fresh costmap
+    g_fresh = _world(size=10.0, origin=(-5.0, -5.0), res=0.1, fill=0)
+    g_haz = sp.apply_hazards(g_fresh, [(1.5, -0.5, 0.65)])
+    assert g_haz.cost(1.5, -0.5) == 100
+    assert sp.path_crosses_lethal([(0.0, -0.5), (3.0, -0.5)], g_haz, int(cfg['lethal_cost'])) is True
+
+
+def test_park_elevated_picnic_table_and_trunk_vantage_selection(ws_root, survey_cfg):
+    """Park world elevated frogs (`coqui_04` on 1.1 m picnic table, `coqui_05` on `tree_8` trunk):
+    - Classified as `'elevated'` using `ElevationBook` ground height (`~2.989 m`)
+    - When occluded from the initial approach side, `alternate_side_vantages` selects a clear
+      opposite-side (`>= 100 deg`) viewpoint outside obstacle footprints
+    - `coqui_survey_node.visit_and_photograph` invokes `alternate_side_vantages` and passes
+      `height_class=kind` to `should_accept_record`."""
+    import yaml
+
+    cfg = dict(_cfg(survey_cfg))
+    park_prof = yaml.safe_load(open(
+        os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config', 'profiles', 'park.yaml'),
+        encoding='utf-8'))
+    cfg.update(park_prof['survey']['coqui_survey']['ros__parameters'])
+
+    eb = sp.ElevationBook(resolution=0.5)
+    xs, ys = np.meshgrid(np.linspace(32.0, 42.0, 21), np.linspace(-12.0, -3.0, 19))
+    eb.update_points(xs.ravel(), ys.ravel(), np.full(xs.size, 2.989))
+
+    # coqui_04 on top of wooden picnic table [36.759, -7.481, 4.086]
+    f04 = [36.759, -7.481, 4.086]
+    gz = eb.ground_z(f04[0], f04[1])
+    assert sp.classify_frog_height(f04[2], gz, 2.99, cfg['elevated_threshold_m']) == 'elevated'
+
+    # Costmap around garden_table_clone_8 with its two A-frame leg bars marked lethal (100)
+    g = _world(size=20.0, origin=(27.0, -17.0), res=0.1, fill=0)
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+    g.data[(X >= 35.55) & (X <= 35.95) & (Y >= -7.75) & (Y <= -6.25)] = 100
+    g.data[(X >= 37.70) & (X <= 38.10) & (Y >= -8.00) & (Y <= -6.65)] = 100
+
+    # Robot approaches from north walkway (36.8, -5.28) where tabletop lip blocks sightline;
+    # alternate_side_vantages steps around to the unoccluded south side (y < -9.2)!
+    alt = sp.alternate_side_vantages(f04, (36.8, -5.28), 'elevated', g, cfg, max_cost=55)
+    assert alt
+    vx, vy, _ = alt[0][1]
+    assert vy < -9.1 and g.is_free(vx, vy, cfg['clearance_m'], 55, allow_unknown=False)
+
+    node_src = open(
+        os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior', 'coqui_survey_node.py'),
+        encoding='utf-8',
+    ).read()
+    assert 'alternate_side_vantages' in node_src
+    assert 'height_class=kind' in node_src

@@ -27,7 +27,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from .cloud_utils import apply, cloud_to_xyz, quat_to_rot, rot_to_rpy, rpy_to_rot, transform_to_matrix, \
     xyz_to_cloud_fields
-from .elevation_map import RollingCostGrid, RollingElevationMap, height_shift
+from .elevation_map import RollingCostGrid, RollingElevationMap, anchor_height_step, height_shift
 from .features import TraversabilityParams, clamp_footprint_cost, compute_traversability
 
 
@@ -53,7 +53,7 @@ class TraversabilityNode(Node):
         # height error grows with range, so it is best used only for the lidar's near-field gap.
         max_ranges = [float(v) for v in d('cloud_max_ranges', [0.0]).value]
         self.max_height_above_robot = float(d('max_height_above_robot', 0.45).value)
-        self.max_depth_below_robot = float(d('max_depth_below_robot', 2.0).value)
+        self.max_depth_below_robot = float(d('max_depth_below_robot', 12.0).value)
         self.self_filter = list(d('self_filter_box', [-0.16, 0.16, -0.13, 0.13, 0.35]).value)
         self.footprint_radius = float(d('footprint_radius', 0.12).value)
         # clamp computed cost inside the robot's own chassis disc to non-lethal so adjacent
@@ -87,6 +87,10 @@ class TraversabilityNode(Node):
         p.step_critical = float(d('step_critical', p.step_critical).value)
         p.roughness_safe = float(d('roughness_safe', p.roughness_safe).value)
         p.roughness_critical = float(d('roughness_critical', p.roughness_critical).value)
+        p.dropoff_min_depth = float(d('dropoff_min_depth', p.dropoff_min_depth).value)
+        p.dropoff_max_range = float(d('dropoff_max_range', p.dropoff_max_range).value)
+        p.convex_horizon_range = float(d('convex_horizon_range', p.convex_horizon_range).value)
+        p.convex_min_slope_deg = float(d('convex_min_slope_deg', p.convex_min_slope_deg).value)
         p.weights = {'slope': float(d('weight_slope', 1.0).value),
                      'step': float(d('weight_step', 1.0).value),
                      'roughness': float(d('weight_roughness', 1.0).value)}
@@ -100,7 +104,8 @@ class TraversabilityNode(Node):
             resolution=float(d('global_resolution', 0.20).value),
             recenter_dist=float(d('global_recenter_distance', 5.0).value),
             alpha=float(d('global_fusion_alpha', 0.5).value),
-            max_cost=int(d('global_max_cost', 90).value))
+            max_cost=int(d('global_max_cost', 90).value),
+            lethal_confirm_hits=int(d('global_lethal_confirm_hits', 4).value))
         self.global_publish_rate = float(d('global_publish_rate', 2.0).value)
         self._last_global_pub = 0.0
 
@@ -311,12 +316,14 @@ class TraversabilityNode(Node):
         normal = T_fr[:3, 2] if self.footprint_follow_slope else None
         zr_foot = zr
         z_map = self.map.ground_height_at(T_fr[0, 3], T_fr[1, 3], normal=normal)
-        if z_map is not None and abs(z_map - zr) < 0.20:
-            dz = 0.25 * float(np.clip(z_map - zr, -0.04, 0.04))
+        dz = anchor_height_step(z_map, zr)
+        if dz != 0.0:
             if self.use_imu_attitude and not self.odom_is_3d:
                 self.z_est += dz
             else:
                 self.z_fix += dz
+            zr_foot = zr + dz
+        elif z_map is not None and abs(z_map - zr) < 0.20:
             zr_foot = z_map
         self.map.set_footprint(T_fr[0, 3], T_fr[1, 3], zr_foot, self.footprint_radius, stamp,
                                normal=normal)
@@ -333,13 +340,14 @@ class TraversabilityNode(Node):
         t0 = time.perf_counter()
         now = self.get_clock().now()
         self.map.expire(now.nanoseconds * 1e-9)
-        layers = compute_traversability(self.map.h, self.params)
-        cost = layers['cost']
-        obst_cost = layers['obstacle_cost']
-        terr_cost = layers['terrain_cost']
         stamp_tf, T_fr, T_tf = self.last_pose
         stamp = stamp_tf
         X, Y = self.map.cell_centers()
+        layers = compute_traversability(
+            self.map.h, self.params, sensor_xy=(T_fr[0, 3], T_fr[1, 3]), X=X, Y=Y)
+        cost = layers['cost']
+        obst_cost = layers['obstacle_cost']
+        terr_cost = layers['terrain_cost']
         if self.footprint_clear_radius > 0.0:
             cost = clamp_footprint_cost(cost, X, Y, T_fr[0, 3], T_fr[1, 3],
                                         self.footprint_clear_radius, self.footprint_max_cost)
@@ -348,8 +356,12 @@ class TraversabilityNode(Node):
             terr_cost = clamp_footprint_cost(terr_cost, X, Y, T_fr[0, 3], T_fr[1, 3],
                                              self.footprint_clear_radius, self.footprint_max_cost)
 
+        lethal_slope_mask = (
+            (cost >= self.obstacle_cost)
+            & ((np.nan_to_num(layers['slope_deg']) >= self.params.slope_critical_deg) | layers['dropoff_lethal'])
+        )
         self.global_map.move_to(T_fr[0, 3], T_fr[1, 3])
-        self.global_map.update_from_local(X, Y, terr_cost)
+        self.global_map.update_from_local(X, Y, terr_cost, lethal_mask=lethal_slope_mask)
 
         def _pack_i8(arr):
             buf = array.array('b')
@@ -434,10 +446,11 @@ class TraversabilityNode(Node):
                                    throttle_duration_sec=30.0)
             return
         known = np.isfinite(self.map.h).mean() * 100
+        z_drift = self.z_fix if self.odom_is_3d else self.z_est
         self.get_logger().info(
             f"clouds {s['clouds']} ({s['points'] / s['clouds']:.0f} pts avg, {s['proc_ms'] / s['clouds']:.1f} ms), "
             f"maps {s['pubs']} ({s['pub_ms'] / max(s['pubs'], 1):.1f} ms), known {known:.0f} %, "
-            f"z_est {self.z_est:+.2f} m, per frame {self.frames_seen}, "
+            f"z_est {z_drift:+.2f} m, per frame {self.frames_seen}, "
             f"clouds dropped (no pose at their stamp) {s['tf_drop']}")
         self.frames_seen = {}
         for k in s:
