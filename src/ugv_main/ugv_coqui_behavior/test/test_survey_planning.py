@@ -563,3 +563,63 @@ def test_elevated_perch_alternate_side_vantage_and_record_acceptance():
         tri, visually_confirmed=False, vantage='reached', los_clear=True, grid=g, cfg=CFG,
         heard_near=True, height_class='elevated')
     assert ok_e and why_e == 'acoustic_only_occluded'
+
+
+def test_next_home_waypoints_in_window_blocked_by_unknown_follows_breadcrumbs():
+    """Regression for 2026-12-01 park homing failure (`survey_20261201_233749_bfa5`):
+    `home = (47.0, 1.0)` lies inside the `56x50 m` rolling costmap window, YET the direct diagonal
+    from `(31.0, -12.5)` to `(47.0, 1.0)` (and `home` itself) is `-1` unknown while an L-shaped
+    corridor up to `y = 9.0` and east to `x = 47.0` is mapped (`cost = 0`).
+    1) `next_home_waypoints` must NOT early-return `[(47.0, 1.0)]` only!
+    2) Staging step-by-step with `GridPlanner(allow_unknown=True)` + `path_unknown_run_m <= 1.2 m`
+       (revealing a 4.8 m LiDAR disc at each reached waypoint) brings the rover all the way back
+       within `< 1.0 m` of `home` without ever crossing `> 1.2 m` of `-1` void!"""
+    n_x, n_y = int(56.0 / 0.2), int(50.0 / 0.2)
+    g = sp.Grid(3.0, -37.0, 0.2, np.full((n_y, n_x), -1, dtype=np.int16))
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+
+    # Mapped L-shaped corridor: north corridor x in [29, 34], y in [-15, 11]; east corridor x in [29, 49], y in [7, 11]
+    g.data[(X >= 29.0) & (X <= 34.0) & (Y >= -15.0) & (Y <= 11.0)] = 0
+    g.data[(X >= 29.0) & (X <= 49.0) & (Y >= 7.0) & (Y <= 11.0)] = 0
+
+    home = (47.0, 1.0)
+    rx, ry = 31.0, -12.5
+    breadcrumbs = [
+        (47.0, 1.0), (45.0, 4.0), (42.8, 8.7), (38.2, 8.8),
+        (33.1, 8.5), (32.2, 2.0), (32.0, -5.0), (31.5, -9.5),
+    ]
+    cfg = dict(CFG, max_unknown_path_m=1.2)
+
+    # Stage 0 check: direct path to home cuts across >10 m of `-1` cells
+    pl0 = sp.GridPlanner(g, cfg['clearance_m'], cfg['lethal_cost'], allow_unknown=True)
+    _, pts_direct = pl0.plan_path((rx, ry), home)
+    assert pts_direct is not None and sp.path_unknown_run_m(pts_direct, g) > 8.0
+
+    cands0 = sp.next_home_waypoints((rx, ry), home, breadcrumbs, g, cfg)
+    assert len(cands0) > 1, 'must include breadcrumbs & staging points even when home is inside costmap!'
+
+    failed = []
+    for _stage in range(12):
+        if math.hypot(rx - home[0], ry - home[1]) <= 1.0:
+            break
+        pl = sp.GridPlanner(g, cfg['clearance_m'], cfg['lethal_cost'], allow_unknown=True)
+        cands = sp.next_home_waypoints((rx, ry), home, breadcrumbs, g, cfg, failed=failed)
+        chosen = None
+        for cand in cands[:12]:
+            L, pts = pl.plan_path((rx, ry), cand)
+            if L is None:
+                continue
+            if sp.path_crosses_lethal(pts, g, cfg['lethal_cost']):
+                continue
+            if sp.path_unknown_run_m(pts, g) > 1.2:
+                continue
+            chosen = cand
+            break
+        assert chosen is not None, f'no valid safe home stage from ({rx:.2f}, {ry:.2f}); cands={cands[:6]}'
+        rx, ry = chosen
+        # Simulate 4.8 m 3D LiDAR clearing ground as the rover reaches `(rx, ry)`
+        g.data[(X - rx) ** 2 + (Y - ry) ** 2 <= 4.8 ** 2] = 0
+
+    assert math.hypot(rx - home[0], ry - home[1]) <= 1.0, f'ended at ({rx:.2f}, {ry:.2f}) instead of {home}'

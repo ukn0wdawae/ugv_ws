@@ -45,6 +45,10 @@ class Grid:
         return int(math.floor((x - self.origin_x) / self.resolution)), \
             int(math.floor((y - self.origin_y) / self.resolution))
 
+    def world(self, cx, cy):
+        return (self.origin_x + (int(cx) + 0.5) * self.resolution,
+                self.origin_y + (int(cy) + 0.5) * self.resolution)
+
     def inside(self, x, y):
         cx, cy = self.cell(x, y)
         return 0 <= cx < self.width and 0 <= cy < self.height
@@ -1106,14 +1110,37 @@ def next_home_waypoints(robot_xy, home_xy, breadcrumbs, grid, cfg, failed=None):
         return x0 <= px <= x1 and y0 <= py <= y1
 
     if _inside_margin(hx, hy, pad=0.5):
-        return [(hx, hy)]
+        # Try direct home first, YET still include known-free breadcrumbs and staging steps below!
+        # Otherwise, if `home` is inside a large costmap (e.g. 56x50 m park) behind >1.2 m of `-1`
+        # unknown cells, NavfnPlanner cuts straight across the `-1` void, `plan_length` rejects it,
+        # and an early return here leaves zero fallback waypoints!
+        pass
 
     d_home = math.hypot(hx - rx, hy - ry)
     cands = []
-    # 1) Prefer recorded breadcrumbs (known-drivable trail!) that lie inside the rolling window and
-    #    advance substantially toward home, farthest-along-route (closest to home) first.
+
+    def _add_cand(pt, sep=1.2):
+        if any(math.hypot(pt[0] - fx, pt[1] - fy) < failed_r for fx, fy in failed):
+            return False
+        if all(math.hypot(pt[0] - c[0], pt[1] - c[1]) > sep for c in cands):
+            cands.append((float(pt[0]), float(pt[1])))
+            return True
+        return False
+
+    # 0) Direct home candidate when inside the rolling costmap window
+    if _inside_margin(hx, hy, pad=0.5):
+        if grid is None:
+            _add_cand((hx, hy), sep=0.5)
+        else:
+            snapped_h = grid.nearest_free(hx, hy, clearance, lethal, max_search=1.5, allow_unknown=True)
+            if snapped_h is not None:
+                _add_cand(snapped_h, sep=0.5)
+
+    # 1) Recorded breadcrumbs (`good_spots` / `listened`) on known-free ground (`allow_unknown=False`)
+    #    that advance toward home: include BOTH farthest-along-route (fast long hops when mapped) AND
+    #    nearest-step progressive breadcrumbs (around L-bends where diagonal shortcuts cross `-1`).
     if breadcrumbs:
-        bc_scored = []
+        bc_valid = []
         for bx, by in breadcrumbs:
             bx, by = float(bx), float(by)
             if not _inside_margin(bx, by, pad=1.0):
@@ -1126,38 +1153,67 @@ def next_home_waypoints(robot_xy, home_xy, breadcrumbs, grid, cfg, failed=None):
                 continue
             pt = (bx, by)
             if grid is not None:
-                snapped = grid.nearest_free(bx, by, clearance, lethal, max_search=2.0)
+                snapped = grid.nearest_free(bx, by, clearance, lethal, max_search=2.0, allow_unknown=False)
                 if snapped is None:
                     continue
                 pt = snapped
-            bc_scored.append((d_rem, pt))
-        bc_scored.sort(key=lambda t: t[0])
-        for _, pt in bc_scored:
-            if all(math.hypot(pt[0] - c[0], pt[1] - c[1]) > 1.5 for c in cands):
-                cands.append(pt)
-                if len(cands) >= 6:
+            bc_valid.append((d_rem, d_step, pt))
+        # 1a) Farthest along route (closest to home)
+        for _, _, pt in sorted(bc_valid, key=lambda t: t[0]):
+            _add_cand(pt, sep=1.5)
+            if len(cands) >= 5:
+                break
+        # 1b) Nearest progressive step from current robot pose (follows mapped L-corridors)
+        added_near = 0
+        for _, _, pt in sorted(bc_valid, key=lambda t: t[1]):
+            if _add_cand(pt, sep=1.5):
+                added_near += 1
+                if added_near >= 3:
                     break
 
-    # 2) Projection onto the rolling-window rim along robot -> home (and slight +/- angle offsets)
+    # 2) Known-free frontier staging point along ray toward home (bridges `-1` gaps ~4.5 m at a time)
+    if grid is not None and d_home > 1.8:
+        stage_pt = safe_staging_point((rx, ry), (hx, hy), grid, dict(cfg, survey_area=None), min_standoff=0.0)
+        if stage_pt is not None:
+            if (math.hypot(stage_pt[0] - rx, stage_pt[1] - ry) >= 1.0
+                    and math.hypot(hx - stage_pt[0], hy - stage_pt[1]) < d_home - 0.8):
+                _add_cand(stage_pt, sep=1.0)
+
+    # 3) Multi-range projections toward home snapped onto known-free ground first
     if grid is not None:
         max_r = max(2.0, 0.38 * min(grid.width, grid.height) * grid.resolution)
     else:
         max_r = 15.0
-    step_r = min(d_home, max_r)
     base_ang = math.atan2(hy - ry, hx - rx)
-    for da_deg in (0.0, 20.0, -20.0, 40.0, -40.0):
-        a = base_ang + math.radians(da_deg)
-        px, py = rx + step_r * math.cos(a), ry + step_r * math.sin(a)
-        pt = (px, py)
-        if grid is not None:
-            snapped = grid.nearest_free(px, py, clearance, lethal, max_search=3.5)
-            if snapped is None:
-                continue
-            pt = snapped
-        if any(math.hypot(pt[0] - fx, pt[1] - fy) < failed_r for fx, fy in failed):
-            continue
-        if all(math.hypot(pt[0] - c[0], pt[1] - c[1]) > 1.0 for c in cands):
-            cands.append(pt)
+    radii = []
+    for r_raw in (min(d_home, max_r), min(d_home, 9.0), min(d_home, 4.5)):
+        if r_raw >= 1.5 and all(abs(r_raw - prev) > 1.2 for prev in radii):
+            radii.append(r_raw)
+    for step_r in radii:
+        for da_deg in (0.0, 20.0, -20.0, 40.0, -40.0):
+            a = base_ang + math.radians(da_deg)
+            px, py = rx + step_r * math.cos(a), ry + step_r * math.sin(a)
+            pt = (px, py)
+            if grid is not None:
+                snapped = grid.nearest_free(px, py, clearance, lethal, max_search=3.5, allow_unknown=False)
+                if snapped is None:
+                    continue
+                pt = snapped
+            _add_cand(pt, sep=1.0)
+
+    # Last-resort fallback when entire local window is unknown (`-1`)
+    if not cands:
+        step_r = min(d_home, max_r)
+        for da_deg in (0.0, 20.0, -20.0, 40.0, -40.0):
+            a = base_ang + math.radians(da_deg)
+            px, py = rx + step_r * math.cos(a), ry + step_r * math.sin(a)
+            pt = (px, py)
+            if grid is not None:
+                snapped = grid.nearest_free(px, py, clearance, lethal, max_search=3.5, allow_unknown=True)
+                if snapped is None:
+                    continue
+                pt = snapped
+            _add_cand(pt, sep=1.0)
     return cands
 
 
@@ -1179,22 +1235,31 @@ class GridPlanner:
             infl |= np.roll(np.roll(blocked, dy, 0), dx, 1)
         self.blocked = infl
 
-    def plan(self, start, goal):
+    def plan_path(self, start, goal):
+        """Return `(length_m, [(x, y), ...])` for 8-connected A* path, or `(None, None)`."""
         g = self.g
         s, t = g.cell(*start), g.cell(*goal)
         H, W = self.blocked.shape
         if not (0 <= t[0] < W and 0 <= t[1] < H) or self.blocked[t[1], t[0]]:
-            return None
+            return None, None
         if not (0 <= s[0] < W and 0 <= s[1] < H):
-            return None
+            return None, None
         openq = [(0.0, 0.0, s)]
         best = {s: 0.0}
+        parent = {}
         steps = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
                  (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
         while openq:
             _, cost, c = heapq.heappop(openq)
             if c == t:
-                return cost * g.resolution
+                pts = []
+                cur = c
+                while cur in parent:
+                    pts.append(g.world(*cur))
+                    cur = parent[cur]
+                pts.append(g.world(*s))
+                pts.reverse()
+                return cost * g.resolution, pts
             if cost > best.get(c, 1e18):
                 continue
             for dx, dy, w in steps:
@@ -1204,8 +1269,13 @@ class GridPlanner:
                 nc = cost + w
                 if nc < best.get(n, 1e18):
                     best[n] = nc
+                    parent[n] = c
                     heapq.heappush(openq, (nc + math.hypot(t[0] - n[0], t[1] - n[1]), nc, n))
-        return None
+        return None, None
+
+    def plan(self, start, goal):
+        length_m, _ = self.plan_path(start, goal)
+        return length_m
 
 
 def path_length(points):

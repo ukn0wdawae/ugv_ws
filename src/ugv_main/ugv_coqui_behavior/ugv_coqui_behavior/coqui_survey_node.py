@@ -699,14 +699,15 @@ class CoquiSurveyNode(Node):
             return None
         return sp.path_terrain_cost(pts, g_map, self.cfg['path_slope_weight'])
 
-    def best_reachable(self, candidates, extra_cost=None, fast_accept=False):
-        """candidates: [(x, y, ...)] in preference order. Plans to the first plan_check_max and
-        returns (candidate, path_len) with the lowest (rank + path) cost, or (None, None).
+    def best_reachable(self, candidates, extra_cost=None, fast_accept=False, max_checks=None):
+        """candidates: [(x, y, ...)] in preference order. Plans to the first `max_checks` (default
+        `plan_check_max`) and returns (candidate, path_len) with the lowest (rank + path) cost, or (None, None).
         When fast_accept=True (continuous frontier exploration), accept the first candidate whose
         planned path is flat and close to straight-line distance instead of making extra RPC round-trips."""
         p = self.pose(quiet=True) if fast_accept else None
+        limit = int(self.cfg['plan_check_max']) if max_checks is None else int(max_checks)
         best, best_cost = None, None
-        for rank, cand in enumerate(candidates[:self.cfg['plan_check_max']]):
+        for rank, cand in enumerate(candidates[:limit]):
             L = self.plan_length(cand[0], cand[1])
             if L is None:
                 continue
@@ -817,12 +818,12 @@ class CoquiSurveyNode(Node):
             self._since_listen_m += math.hypot(p[0] - self._last_odo_xy[0], p[1] - self._last_odo_xy[1])
         self._last_odo_xy = (p[0], p[1])
 
-    def navigate(self, x, y, yaw, label, abort_on_call=False, handoff_frontier=False):
+    def navigate(self, x, y, yaw, label, abort_on_call=False, handoff_frontier=False, periodic_listen=False):
         """Drive with Nav2. Returns 'SUCCEEDED', 'HANDOFF' (preemptive frontier handoff while moving),
-        'FAILED', 'CALL' (cancelled because a new call was heard) or 'TIMEOUT'."""
+        'FAILED', 'CALL' (cancelled because a new call was heard), 'LISTEN', or 'TIMEOUT'."""
         self.publish_markers(goal=(x, y, yaw, label))
         try:
-            res = self._navigate(x, y, yaw, abort_on_call, handoff_frontier)
+            res = self._navigate(x, y, yaw, abort_on_call, handoff_frontier, periodic_listen)
         finally:
             if not handoff_frontier or self._active_nav_handle is None:
                 self.publish_markers(goal=None)
@@ -834,7 +835,7 @@ class CoquiSurveyNode(Node):
             return 'FAILED'
         return res
 
-    def _navigate(self, x, y, yaw, abort_on_call, handoff_frontier=False):
+    def _navigate(self, x, y, yaw, abort_on_call, handoff_frontier=False, periodic_listen=False):
         self._check_safety_abort()
         g = NavigateToPose.Goal()
         g.pose = self._goal_pose(x, y, yaw)
@@ -877,7 +878,8 @@ class CoquiSurveyNode(Node):
                 if self.pending_call is not None:
                     self._cancel_active_nav()
                     return 'CALL'
-                if self.listening_for_new_calls and self._since_listen_m >= self.cfg['explore_listen_every_m']:
+                if periodic_listen and self.listening_for_new_calls and \
+                        self._since_listen_m >= self.cfg['explore_listen_every_m']:
                     self._cancel_active_nav()
                     return 'LISTEN'
             if handoff_frontier and p is not None and now_t - t_start > 0.8:
@@ -1203,13 +1205,14 @@ class CoquiSurveyNode(Node):
             d_home = math.hypot(self.home[0] - p[0], self.home[1] - p[1])
             if d_home <= tol:
                 return True, round(d_home, 2)
+            breadcrumbs = list(self.good_spots) + list(self.listened)
             cands = sp.next_home_waypoints(
-                (p[0], p[1]), (self.home[0], self.home[1]), self.good_spots, self.grid(), self.cfg,
+                (p[0], p[1]), (self.home[0], self.home[1]), breadcrumbs, self.grid(), self.cfg,
                 failed=home_failed)
-            goal, _ = self.best_reachable(cands)
+            goal, _ = self.best_reachable(cands, max_checks=12)
             if goal is None:
                 self.clear_costmaps(include_global=False)
-                goal, _ = self.best_reachable(cands)
+                goal, _ = self.best_reachable(cands, max_checks=12)
             if goal is None:
                 break
             is_final = math.hypot(goal[0] - self.home[0], goal[1] - self.home[1]) < 0.5
@@ -1411,7 +1414,7 @@ class CoquiSurveyNode(Node):
         yaw = math.atan2(goal[1] - p[1], goal[0] - p[0])
         self._explore_goal = (goal[0], goal[1]) if mode == 'frontier' else None
         res = self.navigate(goal[0], goal[1], yaw, mode, abort_on_call=True,
-                            handoff_frontier=(mode == 'frontier'))
+                            handoff_frontier=(mode == 'frontier'), periodic_listen=True)
         if res in ('CALL', 'HANDOFF'):
             return True
         if res == 'LISTEN':   # it has been driving for a while: stand and listen (the only bearings good for positions)
@@ -1440,9 +1443,11 @@ class CoquiSurveyNode(Node):
         self.listening_for_new_calls = True
         if goal is not None:
             yaw = math.atan2(lead['pos'][1] - goal[1], lead['pos'][0] - goal[0])
-            if self.navigate(goal[0], goal[1], yaw, lead['id'], abort_on_call=True) == 'CALL':
+            if self.navigate(goal[0], goal[1], yaw, lead['id'], abort_on_call=True,
+                             periodic_listen=False) == 'CALL':
                 return
             self.sleep(self.cfg['lead_listen_sec'], abort_on_call=True)
+            self._since_listen_m = 0.0
             if self.pending_call is None:
                 self._check_passive_trigger()
             if self.pending_call is not None:

@@ -27,7 +27,8 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from .cloud_utils import apply, cloud_to_xyz, quat_to_rot, rot_to_rpy, rpy_to_rot, transform_to_matrix, \
     xyz_to_cloud_fields
-from .elevation_map import RollingCostGrid, RollingElevationMap, anchor_height_step, height_shift
+from .elevation_map import RollingCostGrid, RollingElevationMap, anchor_height_step, height_shift, \
+    transform_xy_grid
 from .features import TraversabilityParams, clamp_footprint_cost, compute_traversability
 
 
@@ -37,6 +38,7 @@ class TraversabilityNode(Node):
         super().__init__('terrain_traversability')
         d = self.declare_parameter
         self.fixed_frame = d('fixed_frame', 'odom').value
+        self.global_frame = d('global_frame', 'map').value
         self.robot_frame = d('robot_frame', 'base_footprint').value
         topics = list(d('cloud_topics', ['/scan_cloud']).value)
         strides = list(d('cloud_strides', [1]).value)
@@ -108,6 +110,7 @@ class TraversabilityNode(Node):
             lethal_confirm_hits=int(d('global_lethal_confirm_hits', 4).value))
         self.global_publish_rate = float(d('global_publish_rate', 2.0).value)
         self._last_global_pub = 0.0
+        self._global_active_frame = None
 
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -209,6 +212,16 @@ class TraversabilityNode(Node):
                 return self.tf_buffer.lookup_transform(target, source, Time())
             except TransformException as e:
                 self.get_logger().warn(f'TF {target}<-{source}: {e}', throttle_duration_sec=5.0)
+                return None
+
+    def _lookup_quiet(self, target, source, stamp):
+        """Non-blocking transform lookup without warning spam (allows fallback when `map` is absent)."""
+        try:
+            return self.tf_buffer.lookup_transform(target, source, stamp)
+        except TransformException:
+            try:
+                return self.tf_buffer.lookup_transform(target, source, Time())
+            except TransformException:
                 return None
 
     def robot_pose(self, stamp, exact=False, update_z=False):
@@ -360,8 +373,19 @@ class TraversabilityNode(Node):
             (cost >= self.obstacle_cost)
             & ((np.nan_to_num(layers['slope_deg']) >= self.params.slope_critical_deg) | layers['dropoff_lethal'])
         )
-        self.global_map.move_to(T_fr[0, 3], T_fr[1, 3])
-        self.global_map.update_from_local(X, Y, terr_cost, lethal_mask=lethal_slope_mask)
+        g_frame = self.fixed_frame
+        Xg, Yg, rx_g, ry_g = X, Y, float(T_fr[0, 3]), float(T_fr[1, 3])
+        if self.global_frame and self.global_frame != self.fixed_frame:
+            tf_gm = self._lookup_quiet(self.global_frame, self.fixed_frame, stamp)
+            if tf_gm is not None:
+                g_frame = self.global_frame
+                Xg, Yg, rx_g, ry_g = transform_xy_grid(
+                    transform_to_matrix(tf_gm.transform), X, Y, T_fr[0, 3], T_fr[1, 3])
+        if self._global_active_frame is not None and self._global_active_frame != g_frame:
+            self.global_map.reset()
+        self._global_active_frame = g_frame
+        self.global_map.move_to(rx_g, ry_g)
+        self.global_map.update_from_local(Xg, Yg, terr_cost, lethal_mask=lethal_slope_mask)
 
         def _pack_i8(arr):
             buf = array.array('b')
@@ -391,7 +415,7 @@ class TraversabilityNode(Node):
                 (now_mono - self._last_global_pub) >= (1.0 / max(self.global_publish_rate, 0.2)):
             self._last_global_pub = now_mono
             gg = OccupancyGrid()
-            gg.header.frame_id = self.fixed_frame
+            gg.header.frame_id = g_frame
             gg.header.stamp = stamp
             gg.info.resolution = self.global_map.res
             gg.info.width = gg.info.height = self.global_map.n

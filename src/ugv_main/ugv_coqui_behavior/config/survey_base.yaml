@@ -128,7 +128,7 @@ coqui_survey:
     max_mission_sec: 3600.0
     return_home: true
     home_tolerance_m: 1.2
-    home_max_stages: 20
+    home_max_stages: 30
     output_dir: /root/ugv_ws/coqui_surveys
     geo_ref: ''                   # GPS-denied: '' = no lat/lon. Or a surveyed point 'lat,lon,map_x,map_y,heading_deg'
     nav_goal_timeout_sec: 90.0
