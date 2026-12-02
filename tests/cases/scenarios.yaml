@@ -38,6 +38,31 @@ smoke_tests:
       max_false_positives: 0
       require_return_home: true
 
+  - id: smoke1_park_short
+    profile: park
+    seed: 0
+    randomize: false
+    max_mission_sec: 360
+    spawn: [47.0, 1.0, 3.07, 3.05]
+    origin: "park_coqui_survey.world east walkway entrance"
+    expect:
+      min_frogs_matched: 1
+      max_false_positives: 0
+      allow_crash: false
+      allow_fall: false
+
+  - id: full6_park_complete
+    profile: park
+    seed: 0
+    randomize: false
+    max_mission_sec: 2400
+    spawn: [47.0, 1.0, 3.07, 3.05]
+    origin: "park_coqui_survey.world full 6-frog park survey (lawn, bench, shrub thicket, picnic table, tree_8)"
+    expect:
+      min_frogs_matched: 4
+      max_false_positives: 0
+      require_return_home: true
+
 acoustic_tests:
   # Recorded failure, 2026-11-24: 9 minutes, 0 of 6 frogs located, two phantoms saved (1.8 and 3.3 m from any frog, claimed
   # +/-0.18 and +/-0.12 m), circling between a frog in tall grass and one in the open, photos of empty ground.

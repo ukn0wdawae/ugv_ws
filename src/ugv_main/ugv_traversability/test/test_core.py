@@ -286,4 +286,100 @@ def test_rolling_cost_grid_persists_non_lethal_slope_costs():
     iy_steep = int(np.floor((1.8 - g.origin[1]) / g.res))
     assert g.data[iy_flat, ix_flat] == 0
     assert 60 <= g.data[iy_hill, ix_flat] <= 80
-    assert g.data[iy_steep, ix_flat] == 90  # strictly < 100 so StaticLayer never locks lethal cells
+    assert g.data[iy_steep, ix_flat] == 90  # strictly < 100 on a single scan so transient noise never locks lethal
+
+
+def test_dropoff_detects_occluded_cliff_without_false_positives_on_rings_or_boulders():
+    """Mean-Value-Theorem polar drop-off check:
+    1) Plateau z=0 (X <= 0.8) -> occluded NaN gap -> lower slope z=-0.9 (X >= 1.8) flags lip lethal (100).
+    2) Gentle 14 deg downhill ramp with 0.7 m NaN lidar ring gaps stays traversable (< 100).
+    3) 0.30 m boulder on flat ground casting a NaN shadow onto z=0 behind it never flags flat ground."""
+    X, Y = grid(n=120)
+    # 1) Occluded cliff drop-off
+    h_cliff = np.zeros_like(X)
+    h_cliff[(X > 0.80) & (X < 1.80)] = np.nan
+    h_cliff[X >= 1.80] = -0.90
+    L_cliff = compute_traversability(h_cliff, P, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    lip = (X >= 0.72) & (X <= 0.80) & (np.abs(Y) < 0.8)
+    assert (L_cliff['cost'][lip] == 100).mean() > 0.85
+    assert L_cliff['dropoff_lethal'][lip].mean() > 0.85
+
+    # 2) Gentle 14 deg downhill ramp with NaN lidar ring gaps -> never flagged as drop-off
+    h_ramp = -np.tan(np.radians(14.0)) * np.maximum(X, 0.0)
+    h_ramp[(X > 0.90) & (X < 1.60)] = np.nan
+    L_ramp = compute_traversability(h_ramp, P, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    assert not L_ramp['dropoff_lethal'].any()
+    known_ramp = L_ramp['cost'] >= 0
+    assert (L_ramp['cost'][known_ramp] < 100).all()
+
+    # 3) Positive boulder (0.30 m) at X=0.8..1.1 casting NaN shadow X=1.1..1.8 onto flat z=0 ground
+    h_boulder = np.zeros_like(X)
+    b_mask = ((X - 0.95) ** 2 + Y ** 2) <= 0.18 ** 2
+    h_boulder[b_mask] = 0.30
+    shadow = (X > 1.10) & (X < 1.80) & (np.abs(Y) < 0.22)
+    h_boulder[shadow] = np.nan
+    L_boulder = compute_traversability(h_boulder, P, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    behind = (X >= 1.95) & (X <= 2.40) & (np.abs(Y) < 0.25)
+    assert (L_boulder['cost'][behind] == 0).all()
+
+
+def test_convex_rollover_horizon_flags_lip_before_complete_occlusion():
+    """Simulate approaching a convex ridge crest that curves smoothly from 0 deg through 21 deg
+    and vanishes into complete self-occlusion (NaN forever past X = 1.35 m, no lower hits).
+    Extrapolating the downward-accelerating slope across the missing half-window marks the rim lethal."""
+    X, Y = grid(n=100)
+    # Quadratic downward rollover starting at X = 0.35 m: dz/dx = -0.78 * (X - 0.35)
+    # At X = 1.20 -> slope ~ 33 deg; clip visible horizon at X = 1.00 m where local fit_planes alone sees ~22 deg
+    u = np.maximum(X - 0.35, 0.0)
+    h = -0.36 * (u ** 2)
+    h[X > 1.05] = np.nan
+    p = TraversabilityParams(slope_safe_deg=8.0, slope_critical_deg=23.0, step_outlier_trim=1)
+    L = compute_traversability(h, p, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    rim = (X >= 0.96) & (X <= 1.05) & (np.abs(Y) < 0.5)
+    assert (L['cost'][rim] == 100).mean() > 0.8
+
+
+def test_rolling_cost_grid_graduates_persistent_lethal_slope_and_self_clears():
+    from ugv_traversability.elevation_map import RollingCostGrid, anchor_height_step
+    g = RollingCostGrid(length=30.0, resolution=0.20, recenter_dist=5.0, alpha=0.5,
+                        max_cost=90, lethal_confirm_hits=4)
+    g.move_to(0.0, 0.0)
+    X, Y = grid(n=60)
+    local = np.zeros_like(X, dtype=np.int8)
+    local[Y > 0.4] = 90
+    lethal_m = Y > 0.4
+
+    # Updates 1..3 stay <= 90 (rejects transient single-scan flicker)
+    for _ in range(3):
+        g.update_from_local(X, Y, local, lethal_mask=lethal_m)
+    assert int(g.data.max()) == 90
+
+    # 4th confirmation promotes persistent cliff cells to 100 so NavfnPlanner routes around them
+    g.update_from_local(X, Y, local, lethal_mask=lethal_m)
+    ix = int(np.floor((0.0 - g.origin[0]) / g.res))
+    iy_cliff = int(np.floor((0.8 - g.origin[1]) / g.res))
+    assert g.data[iy_cliff, ix] == 100
+
+    # Persists across map recentering
+    g.move_to(8.0, 0.0)
+    ix2 = int(np.floor((0.0 - g.origin[0]) / g.res))
+    iy2 = int(np.floor((0.8 - g.origin[1]) / g.res))
+    assert g.data[iy2, ix2] == 100
+
+    # Re-observing flat/moderate ground resets lethal_hits and clears back below 90
+    g.move_to(0.0, 0.0)
+    cleared = np.full_like(X, 10, dtype=np.int8)
+    g.update_from_local(X, Y, cleared, lethal_mask=np.zeros_like(X, dtype=bool))
+    ix3 = int(np.floor((0.0 - g.origin[0]) / g.res))
+    iy3 = int(np.floor((0.8 - g.origin[1]) / g.res))
+    assert g.data[iy3, ix3] < 90
+
+    # Self-healing z_fix anchor converges smoothly from a 0.55 m 3D odometry slip (>= 0.20 m)
+    zr = 1.00
+    z_map = 1.55
+    for _ in range(40):
+        dz = anchor_height_step(z_map, zr, max_step=0.02, gain=0.25)
+        assert abs(dz) <= 0.02 + 1e-9
+        zr += dz
+    assert abs(z_map - zr) < 0.01
+    assert anchor_height_step(10.0, 1.0, max_mismatch=3.0) == 0.0

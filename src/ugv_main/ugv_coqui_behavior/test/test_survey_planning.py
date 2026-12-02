@@ -448,3 +448,118 @@ def test_low_slope_preference_in_vantage_frontiers_and_path_cost():
     flat_path = [(0.0, -1.0), (5.0, -1.0)]
     steep_path = [(0.0, 1.0), (3.0, 1.0)]
     assert sp.path_terrain_cost(flat_path, g, slope_weight=3.0) < sp.path_terrain_cost(steep_path, g, slope_weight=3.0)
+
+
+def test_downhill_frog_routes_around_switchback_and_rejects_unknown_cliff_shortcut():
+    """Upper ridge (y=+6) and lower trail (y=-6) separated by a cliff band (half lethal 100, half
+    unseen -1) with a gentle switchback connecting them on the west end (x in [-8, -6]).
+    Direct cliff shortcuts must be rejected by `path_unknown_run_m` / `path_crosses_lethal`, while
+    planning around the switchback reaches a safe known-free lower-trail vantage."""
+    g = world(size=24.0, origin=(-12.0, -12.0))
+    # East half of cliff band is unmapped (-1); middle is mapped lethal cliff (100); west x<-6 is switchback (cost=15)
+    rect(g, -6.0, 2.0, -4.0, 4.0, val=100)
+    rect(g, 2.0, 12.0, -4.0, 4.0, val=-1)
+    rect(g, -9.0, -6.0, -4.0, 4.0, val=15)
+
+    robot = (4.0, 6.0)
+    frog = (4.0, -5.8, 2.5)
+
+    # 1) NavfnPlanner-style shortcut straight across the unmapped (-1) cliff has >7 m unknown run -> rejected!
+    shortcut = [(4.0, 6.0), (4.0, 3.5), (4.0, -4.5)]
+    assert sp.path_unknown_run_m(shortcut, g) > 7.0
+    # Short local path grazing <= 0.5 m of unknown stays allowed (<= 1.2 m)
+    local_graze = [(4.0, 6.0), (4.0, 3.7), (3.5, 4.5)]
+    assert sp.path_unknown_run_m(local_graze, g) < 1.0
+
+    # 2) Vantage candidates on known-free ground sit on the lower trail (y <= -4.2) and route via the west switchback
+    vcands = sp.vantage_candidates(frog, robot, 'ground', g, CFG, allow_unknown=False, max_cost=55)
+    assert vcands
+    planner = sp.GridPlanner(g, CFG['clearance_m'], CFG['lethal_cost'], allow_unknown=False)
+    best_goal = vcands[0][1][:2]
+    path_len = planner.plan(robot, best_goal)
+    assert path_len is not None and path_len > 24.0  # detours around west switchback, never straight across cliff
+
+
+def test_mid_cliff_elevated_frog_uses_elevation_book_and_safe_ridge_standoff():
+    """Replay Nov 26 `coqui_004`: robot on upper plateau `(35.35, 8.15, z=14.05)`, frog at
+    `(39.60, -0.35, z=13.94)` perched in a tree mid-cliff (`z_ground=8.88`).
+    1) `ElevationBook` + `classify_frog_height` classifies the frog as `'elevated'` (not `'ground'`).
+    2) Close 1.4..4.2 m vantages are all steep/unknown (`[]`), `safe_staging_point` stays on the flat
+       plateau (`y >= 4.8`), and fallback stand-off radii select a safe plateau viewpoint (`cost == 0`)."""
+    eb = sp.ElevationBook(resolution=0.50)
+    rng = np.random.default_rng(42)
+    xs = rng.uniform(38.8, 40.4, 80)
+    ys = rng.uniform(-1.2, 0.4, 80)
+    zs = np.full(80, 8.88)
+    zs[:15] = 11.5  # bush/branch returns mixed in -> 20th percentile still recovers ground z ~ 8.88
+    eb.update_points(xs, ys, zs)
+    gz = eb.ground_z(39.60, -0.35)
+    assert gz is not None and abs(gz - 8.88) < 0.15
+    assert sp.classify_frog_height(13.94, gz, 14.05, 0.8) == 'elevated'
+    # Unobserved ground far below robot also conservatively classifies as 'elevated'
+    assert sp.classify_frog_height(9.0, None, 14.05, 0.8) == 'elevated'
+
+    g = sp.Grid(28.0, -6.0, 0.10, np.zeros((200, 200), dtype=np.int16))
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+    g.data[(Y >= 2.0) & (Y < 4.6)] = 85   # steep 25-42 deg rollover
+    g.data[Y < 2.0] = -1                  # occluded cliff face
+
+    frog = (39.60, -0.35, 13.94)
+    robot = (35.35, 8.15)
+    cfg = dict(CFG, vantage_max_cost=55)
+
+    # Close vantages around (39.6, -0.35) are all in -1 or cost=85 -> empty when allow_unknown=False
+    assert sp.vantage_candidates(frog, robot, 'elevated', g, cfg, allow_unknown=False, max_cost=55) == []
+
+    # Safe staging approaches plateau edge (y >= 4.8) without crossing into cost=85 or -1
+    stage = sp.safe_staging_point(robot, frog[:2], g, cfg, min_standoff=2.8)
+    assert stage is not None and stage[1] >= 4.75 and g.cost(*stage) == 0
+
+    # Extended fallback stand-off finds a safe known-free ridge vantage on the plateau (y >= 4.8)
+    fb = sp.vantage_candidates(
+        frog, stage, 'elevated', g, cfg, allow_unknown=False, extra_radii=[3.0, 4.5, 6.0, 8.0], max_cost=55)
+    assert fb
+    vx, vy, _ = fb[0][1]
+    assert vy >= 4.75 and g.cost(vx, vy) == 0
+
+
+def test_elevated_perch_alternate_side_vantage_and_record_acceptance():
+    """Park picnic-table / tree-trunk elevated perch scenario:
+    1) `alternate_side_vantages` steps >= 100 deg around an elevated frog (preferring ~180 deg opposite)
+       so a frog occluded by a tree trunk or near tabletop lip is photographed from the clear side.
+    2) If an overhead branch/tabletop still occludes the camera even though ground cost underneath `(x, y)`
+       is 0, `should_accept_record(..., height_class='elevated')` accepts a full triangulation + viewpoint
+       hearing rather than falsely rejecting as `'photo_contradicts_open_ground'`, while ground frogs on
+       free ground still reject empty photos."""
+    g = world(size=20.0, origin=(-10.0, -10.0))
+    # Two picnic-table leg assemblies at x = -1.1 and x = +1.1; ground under tabletop center (0, 0) is free (0)
+    rect(g, -1.25, -0.95, -0.6, 0.6, val=100)
+    rect(g, 0.95, 1.25, -0.6, 0.6, val=100)
+    frog = [0.0, -0.3, 1.15]   # 1.15 m high on picnic tabletop (south rim)
+    north_view = (0.0, 1.9)    # robot arrived on north side where tabletop lip occludes upward sightline
+
+    alt = sp.alternate_side_vantages(frog, north_view, 'elevated', g, CFG, max_cost=55)
+    assert alt, 'expected reachable opposite-side viewpoints around picnic table'
+    best_vx, best_vy, _ = alt[0][1]
+    # Opposite side of north_view (+Y) around frog (0, -0.3) is on the south (-Y) side!
+    assert best_vy < -1.8, f'expected opposite south-side vantage, got ({best_vx:.2f}, {best_vy:.2f})'
+    cur_ang = math.atan2(north_view[1] - frog[1], north_view[0] - frog[0])
+    alt_ang = math.atan2(best_vy - frog[1], best_vx - frog[0])
+    assert abs(sp.wrap(alt_ang - cur_ang)) >= 1.75
+
+    tri = {
+        'pos': frog, 'inliers': 9, 'n_origins': 3, 'rays_per_place': [3, 3, 3],
+        'level_sd_db': 1.2, 'baseline_m': 2.5, 'parallax_deg': 28.0, 'uncertainty_m': 0.18,
+    }
+    # Ground frog at (0, -0.3) with free ground cost=0 and empty photo IS rejected
+    ok_g, why_g = sp.should_accept_record(
+        tri, visually_confirmed=False, vantage='reached', los_clear=True, grid=g, cfg=CFG,
+        heard_near=True, height_class='ground')
+    assert not ok_g and why_g == 'photo_contradicts_open_ground'
+
+    # Elevated frog at z=1.15 m above free ground cost=0 is NOT falsely rejected as open ground
+    ok_e, why_e = sp.should_accept_record(
+        tri, visually_confirmed=False, vantage='reached', los_clear=True, grid=g, cfg=CFG,
+        heard_near=True, height_class='elevated')
+    assert ok_e and why_e == 'acoustic_only_occluded'

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unified Gazebo navigation benchmark runner for testing ANY navigation style against all pooled
-# historical scenarios (smoke, slope, hill, forest, drive_trials, slope_physics, hill_terrain).
+# historical scenarios (smoke, slope, hill, forest, park, drive_trials, slope_physics, hill_terrain).
 #
 # Run inside the Docker container (./docker/shell.sh) from ugv_ws root:
 #   ./tests/sim/run_nav_benchmark.sh --suite smoke,slope --localization lidar
@@ -62,6 +62,11 @@ for part in "${PARTS[@]}"; do
     forest)
       run_trial full6_forest forest 0 2400 false
       ;;
+    park)
+      run_trial smoke1_park_short park 0 360 false
+      run_trial smoke2_park_rand1 park 1 600 true
+      run_trial full6_park park 0 2400 false
+      ;;
     phantoms)
       # the mission of 2026-11-24 (two_frog_phantoms_20261124): circled, saved two frogs that do not exist
       run_trial two_frog_phantoms_forest forest 0 540 false
@@ -84,7 +89,7 @@ for part in "${PARTS[@]}"; do
         ${TRAV_PARAMS:+--traversability-params "$TRAV_PARAMS"}
       exit 0
       ;;
-    *) echo "Unknown suite part: $part (use smoke,slope,hill,forest,phantoms,drive_trials,slope_physics,hill_terrain,all)"; exit 2 ;;
+    *) echo "Unknown suite part: $part (use smoke,slope,hill,forest,park,phantoms,drive_trials,slope_physics,hill_terrain,all)"; exit 2 ;;
   esac
 done
 

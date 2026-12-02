@@ -55,6 +55,7 @@ The simulation stack targets **ROS 2 Humble + Gazebo Classic 11** and runs clean
 
 # Useful options:
 ./docker/latest-scripts/run_coqui_survey_sim.sh profile:=hill        # steep mountain switchback world (+11 m climb)
+./docker/latest-scripts/run_coqui_survey_sim.sh profile:=park        # manicured park lawn, benches, picnic tables & thickets
 ./docker/latest-scripts/run_coqui_survey_sim.sh seed:=42             # replay a specific randomized frog layout
 ./docker/latest-scripts/run_coqui_survey_sim.sh randomize:=false     # fixed canonical frog layout (seed=0)
 ./docker/latest-scripts/run_coqui_survey_sim.sh gui:=false           # headless gzserver only
@@ -86,6 +87,7 @@ ros2 run ugv_coqui_behavior eval_survey /root/ugv_ws/coqui_surveys/<run_id>/surv
 
 # Single-command headless trial (isolated ROS_DOMAIN_ID & Gazebo port + automatic grading)
 ./docker/run_coqui_survey_trial.sh smoke1 0 600 lidar forest false
+./docker/run_coqui_survey_trial.sh park_s1 0 600 lidar park false
 ./docker/run_coqui_survey_trial.sh rand_s3 3 2400 lidar forest true
 ```
 
@@ -112,18 +114,19 @@ Defined in `src/ugv_main/ugv_gazebo/models/ugv_pro_audio/model.sdf` and `src/ugv
 
 ### Custom Worlds (`src/ugv_main/ugv_gazebo/worlds/`)
 
-The survey loads only the two `*_coqui_survey.world` files; every world except those and their base `forest.world` is in `worlds/legacy_code/`.
+The survey loads the three `*_coqui_survey.world` files (`forest`, `hill`, `park`); every world except those and their base `forest.world` is in `worlds/legacy_code/`.
 
 - **`forest.world` / `forest_coqui_survey.world`**: Dense forest (`100 m × 50 m`, El Yunque GPS reference, `32 m × 30 m` primary survey box) with rolling dirt terrain, winding trails, 100+ pine trees (`pine_1..5`), dense pine bushes (`bush_pine*`), fallen logs, and 260+ tall-grass tufts (`altaniv*`).
   - **Simulator Physics Repairs**: Original forest trail meshes had `4–9 cm` sharp step lips (lethal cliffs for `8 cm` wheels) and rock-solid collision meshes on grass tufts that capsized the rover. We built `forest_terrain_traversable`, stripped non-physical grass collisions across worlds, removed invisible collision pillars on `coqui_frog/model.sdf`, and tuned physics to `500 Hz` (`max_step_size = 0.002 s`) — taking closed-loop forest drive trials from **8/24 → 24/24**.
 - **`hill.world` / `hill_coqui_survey.world`**: Mountain switchback road climbing **+11 m** vertically (`z ~ 2.4 m` to `13.0 m`, `10°–22°` grades) lined with boulders (`roca3`), dry trees (`tree_8`, `arbol3_dry`, `arbol5`), dry bushes (`dry_bush`, `arbusto3_dry`), and ridge plateaus.
-- **`park.world` / `park_coqui.world` & `lake.world` / `lake_coqui.world`**: Open park obstacle course and sloped/slippery lakeshore worlds, plus compact `*_tagged.world` variants.
+- **`park.world` / `park_coqui_survey.world`**: Manicured park (`36.5 m × 36.0 m` survey box) with paved walkways (`camino_parque`), lawns (`parque`), upright trees (`tree_8`), sprawling multi-stem shrub thickets (`arbolpartes4`), wooden picnic tables (`garden_table`), park benches (`bench`), street lamps (`lamp`), and trash bins (`trash_bin_1`) at `500 Hz` physics (with legacy stray falling mesh `Untitled2` removed).
+- **`lake.world` / `lake_coqui.world`**: Sloped/slippery lakeshore worlds, plus compact `*_tagged.world` variants in `legacy_code/`.
 
 ### 3D Terrain- & Habitat-Aware Frog Randomization
 
 In `forest_coqui_survey.world`, the pine and bush `.obj` assets (`pine_1..6`) carry `10–37 m` scene-space vertex offsets and `+90°` link rotations relative to `<model><pose>`. Naive 2D XY jitter left frogs floating in empty air or buried under rolling terrain.
 
-- **Exact 3D Scene Extraction (`extract_world_scenes.py` → `world_scenes.npz`)**: Transforms every COLLADA, OBJ, and STL terrain/vegetation mesh through Gazebo's `<state>`, `<link>`, `<visual>`, and `<scale>` matrices to precompute millimeter-accurate elevation grids (`ground_elevation_z`) and verified 3D habitat catalogs for both `forest` and `hill`.
+- **Exact 3D Scene Extraction (`extract_world_scenes.py` → `world_scenes.npz`)**: Transforms every COLLADA, OBJ, and STL terrain/vegetation/furniture mesh through Gazebo's `<state>`, `<link>`, `<visual>`, and `<scale>` matrices to precompute millimeter-accurate elevation grids (`ground_elevation_z`) and verified 3D habitat catalogs for `forest`, `hill`, and `park`.
 - **Realistic Per-Run Diversity (`randomize_truth_scenario` in `audio_core.py`)**: Every run of `run_coqui_survey_sim.sh` generates a new seed and places the 6 Coquí frogs across distinct 3D micro-habitats (with shuffled IDs, `>= 3.2 m` pairwise separation, and `>= 4.0 m` spawn clearance):
   - **2 frogs inside dense bushes** (`bush_pine*` interior with overhead canopy, `attenuation: 0.75–0.83`),
   - **2 elevated frogs on trees** — at least **1 literally on top of a young pine crown or fallen pine trunk** (`+1.1..2.5 m`) and **1 perched up a standing pine trunk** (`+1.45..2.20 m`, oriented outward toward clear camera vantages),

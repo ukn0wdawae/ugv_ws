@@ -179,3 +179,53 @@ def test_hill_world_uses_seamless_traversable_meshes_without_stl_crack_filler(ws
         assert os.path.isfile(p), f'missing generated mesh {p}'
         content = open(p, encoding='utf-8').read()
         assert 'TEXCOORD' in content, f'{fn} is missing UV texture coordinates'
+
+
+def test_park_world_profile_and_truth_alignment(ws_root):
+    """Verify park_coqui_survey.world, profiles/park.yaml, and sim_truth/park_survey.yaml:
+    - 500 Hz physics (`max_step_size == 0.002`), no stray falling `Untitled2` dynamic model
+    - All static park obstacles (`parque`, `camino_parque`, `tree_8`, `arbolpartes4`, `garden_table`,
+      `bench`, `lamp`, `trash_bin_1`) are static with collision geometry
+    - 6 `coqui_frog` includes match `park_survey.yaml`, all inside `park.yaml` `survey_area`,
+      and `initial_pose` matches `spawn` while `global_costmap` covers the full park survey box."""
+    import yaml
+
+    wpath = os.path.join(ws_root, 'src', 'ugv_main', 'ugv_gazebo', 'worlds', 'park_coqui_survey.world')
+    p_prof = os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config', 'profiles', 'park.yaml')
+    p_truth = os.path.join(ws_root, 'src', 'ugv_main', 'ugv_audio', 'config', 'sim_truth', 'park_survey.yaml')
+
+    txt = open(wpath, encoding='utf-8').read()
+    assert 'Untitled2' not in txt, 'stray falling Untitled2 mesh from legacy park.world must be stripped'
+    world = ET.fromstring(txt).find('world')
+    step = float(world.findtext('physics/max_step_size'))
+    assert abs(step - 0.002) < 1e-6, f'park_coqui_survey.world should run at 500 Hz (0.002 s), got {step}'
+
+    for m in world.findall('model'):
+        mname = m.attrib.get('name', '')
+        assert (m.findtext('static') or '').strip() in ('1', 'true'), f'non-static park model {mname}'
+        assert m.findall('.//collision'), f'park model {mname} has no collision geometry'
+
+    prof = yaml.safe_load(open(p_prof, encoding='utf-8'))
+    truth = yaml.safe_load(open(p_truth, encoding='utf-8'))
+    ip = prof['initial_pose']
+    sp_pose = truth['spawn']
+    assert abs(ip[0] - sp_pose[0]) < 1e-3 and abs(ip[1] - sp_pose[1]) < 1e-3
+    assert abs(ip[3] - sp_pose[3]) < 1e-3
+    assert 0.04 <= (sp_pose[2] - ip[2]) <= 0.15
+
+    area = prof['survey']['coqui_survey']['ros__parameters']['survey_area']
+    gc = prof['nav2']['global_costmap']['global_costmap']['ros__parameters']
+    assert gc['width'] >= (area[1] - area[0]) + 10.0
+    assert gc['height'] >= (area[3] - area[2]) + 10.0
+
+    inc_frogs = {
+        inc.findtext('name'): [float(v) for v in inc.findtext('pose').split()[:3]]
+        for inc in world.findall('include')
+        if (inc.findtext('name') or '').startswith('coqui_')
+    }
+    assert len(inc_frogs) == 6
+    for fr in truth['frogs']:
+        fx, fy, fz = fr['pos']
+        assert inc_frogs[fr['id']] == [fx, fy, fz]
+        assert area[0] + 1.0 <= fx <= area[1] - 1.0
+        assert area[2] + 1.0 <= fy <= area[3] - 1.0

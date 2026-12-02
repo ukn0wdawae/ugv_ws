@@ -122,6 +122,93 @@ class Grid:
         return None
 
 
+def apply_hazards(grid, hazards, val=100):
+    """Return a copy of `grid` with persistent tactile hazard discs `[(x, y, radius), ...]` stamped to `val`.
+
+    Survives local/global costmap clears so once the IMU physically detects a rollover/turn-stall
+    lip at `(x, y)`, neither frontier selection, vantage selection, nor ComputePathToPose validation
+    will drive back onto that same lip.
+    """
+    if grid is None or not hazards:
+        return grid
+    out = grid.data.copy()
+    res = grid.resolution
+    for hx, hy, hr in hazards:
+        cx, cy = grid.cell(float(hx), float(hy))
+        r = max(1, int(math.ceil(float(hr) / res)))
+        x0, x1 = max(0, cx - r), min(grid.width, cx + r + 1)
+        y0, y1 = max(0, cy - r), min(grid.height, cy + r + 1)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        wx = grid.origin_x + (xx + 0.5) * res
+        wy = grid.origin_y + (yy + 0.5) * res
+        disc = (wx - float(hx)) ** 2 + (wy - float(hy)) ** 2 <= float(hr) ** 2
+        sub = out[y0:y1, x0:x1]
+        sub[disc] = np.maximum(sub[disc], int(val))
+    return Grid(grid.origin_x, grid.origin_y, res, out)
+
+
+class ElevationBook:
+    """Sparse persistent ground-elevation memory (`0.5 m` cells in `map` frame).
+
+    Remembers the low-percentile terrain height of every ground patch observed during the mission
+    so `ground_z(frog_x, frog_y)` remains available even when a triangulated frog is > 4 m away
+    (outside the 8x8 m local elevation window) on a previously scanned trail or hillside.
+    """
+
+    def __init__(self, resolution=0.50, alpha=0.35):
+        self.res = float(resolution)
+        self.alpha = float(alpha)
+        self.cells = {}  # (ix, iy) -> float ground_z
+
+    def update_points(self, xs, ys, zs):
+        xs = np.asarray(xs, dtype=np.float64)
+        ys = np.asarray(ys, dtype=np.float64)
+        zs = np.asarray(zs, dtype=np.float64)
+        ok = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(zs)
+        if not ok.any():
+            return 0
+        xs, ys, zs = xs[ok], ys[ok], zs[ok]
+        ix = np.floor(xs / self.res).astype(np.int64)
+        iy = np.floor(ys / self.res).astype(np.int64)
+        keys = ((ix + (1 << 29)) << 31) | ((iy + (1 << 29)) & ((1 << 31) - 1))
+        order = np.lexsort((zs, keys))
+        keys_s = keys[order]
+        zs_s = zs[order]
+        ix_s = ix[order]
+        iy_s = iy[order]
+        uniq, starts, counts = np.unique(keys_s, return_index=True, return_counts=True)
+        p20_idx = starts + ((counts - 1) * 20) // 100
+        a = self.alpha
+        cells = self.cells
+        for cx, cy, z_obs in zip(ix_s[starts], iy_s[starts], zs_s[p20_idx]):
+            cell_key = (int(cx), int(cy))
+            prev = cells.get(cell_key)
+            cells[cell_key] = float(z_obs) if prev is None else float((1.0 - a) * prev + a * float(z_obs))
+        return int(len(uniq))
+
+    def ground_z(self, x, y, radius=1.0):
+        if not self.cells:
+            return None
+        fx, fy = float(x), float(y)
+        r = float(radius)
+        k = max(1, int(math.ceil(r / self.res)))
+        cx = int(math.floor(fx / self.res))
+        cy = int(math.floor(fy / self.res))
+        r2 = r * r
+        vals = []
+        for dx in range(-k, k + 1):
+            for dy in range(-k, k + 1):
+                z = self.cells.get((cx + dx, cy + dy))
+                if z is not None:
+                    wx = (cx + dx + 0.5) * self.res
+                    wy = (cy + dy + 0.5) * self.res
+                    if (wx - fx) ** 2 + (wy - fy) ** 2 <= r2:
+                        vals.append(z)
+        return float(np.median(vals)) if vals else None
+
+
 # --------------------------------------------------------------------------------------- loudness
 # A call fades 20 dB per decade of distance, so how loud it is says roughly how far away the frog is. That is
 # what tells two frogs on the same bearing apart, and what exposes a "fix" that is really two frogs' bearings
@@ -209,6 +296,24 @@ def classify_height(frog_z, ground_z, elevated_threshold):
     """'elevated' (perched on a trunk/branch) or 'ground', from the triangulated height above the
     ground the robot is standing on."""
     return 'elevated' if (frog_z - ground_z) >= elevated_threshold else 'ground'
+
+
+def classify_frog_height(frog_z, frog_ground_z, robot_z, elevated_threshold):
+    """3D-terrain-aware frog height classification ('elevated' vs 'ground').
+
+    Uses the measured terrain height `frog_ground_z` at `(frog_x, frog_y)` whenever available so an
+    elevated tree frog down a hillside (whose Z happens to match the upper ridge `robot_z`) is never
+    mistaken for a ground frog. When `frog_ground_z` has not been observed yet (`None`), any large
+    vertical offset `|frog_z - robot_z| >= elevated_threshold` (either perched above or down an
+    unmapped slope below) conservatively selects the wider `'elevated'` standoff until staged closer.
+    """
+    thresh = float(elevated_threshold)
+    fz = float(frog_z)
+    if frog_ground_z is not None and math.isfinite(float(frog_ground_z)):
+        return classify_height(fz, float(frog_ground_z), thresh)
+    if abs(fz - float(robot_z)) >= thresh:
+        return 'elevated'
+    return 'ground'
 
 
 # --------------------------------------------------------------------------- listening stations
@@ -345,6 +450,7 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
     clearance = float(cfg['clearance_m'])
     f_clear = max(clearance, float(cfg.get('frontier_clearance_m', 0.0)), 2.0 * grid.resolution)
     lethal = int(cfg['lethal_cost'])
+    f_lethal = min(lethal, int(cfg.get('frontier_max_cost', 55)))
     failed_r = float(cfg['failed_radius_m'])
 
     clusters = []
@@ -369,17 +475,17 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
     for comp in clusters:
         mx = grid.origin_x + (c0x + sum(p[0] for p in comp) / len(comp) + 0.5) * grid.resolution
         my = grid.origin_y + (c0y + sum(p[1] for p in comp) / len(comp) + 0.5) * grid.resolution
-        # pick the free frontier cell closest to the centroid (fall back to nearest_free around centroid)
+        # pick the free, low-slope frontier cell closest to the centroid (fall back to nearest_free)
         best_pt = None
         best_d2 = 1e18
         for px_i, py_i in comp:
             wx = grid.origin_x + (c0x + px_i + 0.5) * grid.resolution
             wy = grid.origin_y + (c0y + py_i + 0.5) * grid.resolution
             d2 = (wx - mx) ** 2 + (wy - my) ** 2
-            if d2 < best_d2 and grid.is_free(wx, wy, f_clear, lethal, allow_unknown=False):
+            if d2 < best_d2 and grid.is_free(wx, wy, f_clear, f_lethal, allow_unknown=False):
                 best_d2, best_pt = d2, (wx, wy)
         if best_pt is None:
-            best_pt = grid.nearest_free(mx, my, f_clear, lethal, max_search=1.0, allow_unknown=False)
+            best_pt = grid.nearest_free(mx, my, f_clear, f_lethal, max_search=1.0, allow_unknown=False)
             if best_pt is None or grid.cost(*best_pt) < 0:
                 continue
         gx, gy = best_pt
@@ -546,7 +652,8 @@ def accept_partial_triangulation(tri, cfg):
             and tri['rms_deg'] <= max_rms)
 
 
-def should_accept_record(tri, visually_confirmed, vantage, los_clear, grid, cfg, heard_near=None):
+def should_accept_record(tri, visually_confirmed, vantage, los_clear, grid, cfg,
+                         heard_near=None, height_class='ground'):
     """Decide whether a photographed frog estimate should be saved into the survey record.
 
     Prevents recording a false frog (e.g. 5 m off in open ground with an empty photo) which would
@@ -556,6 +663,9 @@ def should_accept_record(tri, visually_confirmed, vantage, los_clear, grid, cfg,
     never enough on its own. Anything else stays a lead to come back to.
     heard_near: whether the frog was heard from the viewpoint in the direction of the fix (None: not at a viewpoint). At a
     few metres a real frog is loud; an unseen one that is never heard there is not there.
+    height_class: 'ground' or 'elevated'. Because `grid` only measures ground-level (<= 0.45 m) obstacles,
+    free ground beneath an elevated branch/crown/tabletop (`height_class == 'elevated'`) does NOT mean
+    the elevated perch itself is unoccluded open ground.
     Returns (accept: bool, reason: str).
     """
     if visually_confirmed:
@@ -565,7 +675,7 @@ def should_accept_record(tri, visually_confirmed, vantage, los_clear, grid, cfg,
     est = tri['pos']
     reject_open = bool(cfg.get('reject_empty_open_photo', True))
     open_ground = False
-    if grid is not None and grid.inside(est[0], est[1]):
+    if height_class != 'elevated' and grid is not None and grid.inside(est[0], est[1]):
         cell_cost = grid.cost(est[0], est[1])
         open_ground = (0 <= cell_cost < int(cfg['lethal_cost']))
     if reject_open and vantage == 'reached' and los_clear and open_ground:
@@ -900,20 +1010,23 @@ def _ls2d(origins, dirs):
 
 
 # ------------------------------------------------------------------------------- vantage point
-def vantage_candidates(frog_xyz, robot_xy, kind, grid, cfg, allow_unknown=False, known=None):
+def vantage_candidates(frog_xyz, robot_xy, kind, grid, cfg, allow_unknown=False, known=None,
+                       extra_radii=None, max_cost=None):
     """Camera viewpoints around a frog, best first: [(score, (x, y, yaw_to_frog), standoff, los_clear)].
-    `kind` is 'ground' or 'elevated' (from classify_height). Line of sight is checked on the costmap
-    (lethal cells between viewpoint and frog block the view of a frog on the ground); for an elevated
-    frog low obstacles do not block, so only the trunk itself (skipped) is near it.
-    allow_unknown=False keeps only viewpoints the robot has already seen to be free: next to a bush the
-    unseen cells usually turn out to be bush once the robot gets close."""
+    `kind` is 'ground' or 'elevated' (from classify_height / classify_frog_height). Line of sight is
+    checked on the costmap (lethal cells between viewpoint and frog block the view of a frog on the
+    ground); for an elevated frog low obstacles do not block, so only the trunk itself (skipped) is near it.
+    allow_unknown=False keeps only viewpoints the robot has already seen to be free: next to a bush or
+    cliff edge the unseen cells usually turn out to be bush or steep drop-off once the robot gets close."""
     fx, fy = frog_xyz[0], frog_xyz[1]
     standoff = cfg['standoff_elevated_m'] if kind == 'elevated' else cfg['standoff_ground_m']
     area = cfg.get('survey_area')
     margin = float(cfg.get('area_margin_m', 1.0))
     frog_ko = float(cfg.get('frog_keepout_m', 0.9))
+    radii_list = cfg['vantage_extra_radii_m'] if extra_radii is None else extra_radii
+    v_lethal = int(cfg['lethal_cost']) if max_cost is None else min(int(cfg['lethal_cost']), int(max_cost))
     out = []
-    for extra in cfg['vantage_extra_radii_m']:
+    for extra in radii_list:
         r = standoff + extra
         for k in range(cfg['vantage_angles']):
             a = 2 * math.pi * k / cfg['vantage_angles']
@@ -924,7 +1037,7 @@ def vantage_candidates(frog_xyz, robot_xy, kind, grid, cfg, allow_unknown=False,
                     continue
             if in_frog_keepout((vx, vy), known, frog_ko):
                 continue
-            if grid is not None and not grid.is_free(vx, vy, cfg['clearance_m'], cfg['lethal_cost'],
+            if grid is not None and not grid.is_free(vx, vy, cfg['clearance_m'], v_lethal,
                                                      allow_unknown=allow_unknown):
                 continue
             los = True
@@ -939,6 +1052,32 @@ def vantage_candidates(frog_xyz, robot_xy, kind, grid, cfg, allow_unknown=False,
             out.append((score, (vx, vy, yaw), r, los))
     out.sort(key=lambda t: t[0])
     return out
+
+
+def alternate_side_vantages(frog_xyz, current_xy, kind, grid, cfg, known=None, max_cost=None,
+                            min_angle_sep_rad=1.75):
+    """Candidate viewpoints on the opposite/orthogonal side of `frog_xyz` from `current_xy`.
+
+    When an elevated frog (on a tree trunk bark perch or on top of an elevated platform/picnic table)
+    is heard clearly at `current_xy` yet occluded in the upward camera frame by the trunk or near table
+    lip, stepping around `frog_xyz` by >= `min_angle_sep_rad` (~100 deg, preferring ~180 deg opposite)
+    exposes the unoccluded face of the perch.
+    """
+    fx, fy = float(frog_xyz[0]), float(frog_xyz[1])
+    cur_ang = math.atan2(float(current_xy[1]) - fy, float(current_xy[0]) - fx)
+    base = vantage_candidates(frog_xyz, current_xy, kind, grid, cfg,
+                              allow_unknown=False, known=known, max_cost=max_cost)
+    alt = []
+    for base_score, (vx, vy, yaw), r, los in base:
+        ang = math.atan2(vy - fy, vx - fx)
+        sep = abs(wrap(ang - cur_ang))
+        if sep < float(min_angle_sep_rad):
+            continue
+        # Prefer opposing azimuths (~pi rad) while still respecting standoff, LOS, and terrain cost
+        opp_bonus = 1.5 * (math.pi - sep)
+        alt.append((base_score + opp_bonus, (vx, vy, yaw), r, los))
+    alt.sort(key=lambda t: t[0])
+    return alt
 
 
 # ------------------------------------------------------------------------- staged return-home
@@ -1073,6 +1212,40 @@ def path_length(points):
     return float(sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:])))
 
 
+def safe_staging_point(robot_xy, target_xy, grid, cfg, known=None, min_standoff=2.8):
+    """Closest already-seen low-slope spot along `target -> robot` so sensors can map near `target`
+    without ever stepping into unseen (`-1`) cliff/bush cells."""
+    rx, ry = float(robot_xy[0]), float(robot_xy[1])
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    d = math.hypot(rx - tx, ry - ty)
+    if d <= float(min_standoff) + 0.4:
+        return None
+    if grid is None:
+        sx = tx + float(min_standoff) * (rx - tx) / d
+        sy = ty + float(min_standoff) * (ry - ty) / d
+        return (sx, sy)
+    ux, uy = (rx - tx) / d, (ry - ty) / d
+    clearance = float(cfg['clearance_m'])
+    s_lethal = min(int(cfg['lethal_cost']), int(cfg.get('vantage_max_cost', 55)))
+    frog_ko = float(cfg.get('frog_keepout_m', 0.9))
+    area = cfg.get('survey_area')
+    margin = float(cfg.get('area_margin_m', 1.0))
+    for r in np.arange(float(min_standoff), d - 0.6, 0.5):
+        sx, sy = tx + float(r) * ux, ty + float(r) * uy
+        snap = grid.nearest_free(sx, sy, clearance, s_lethal, max_search=1.0, allow_unknown=False)
+        if snap is None:
+            continue
+        if area is not None:
+            xmin, xmax, ymin, ymax = (float(v) for v in area)
+            if not (xmin + margin <= snap[0] <= xmax - margin and ymin + margin <= snap[1] <= ymax - margin):
+                continue
+        if in_frog_keepout(snap, known, frog_ko):
+            continue
+        if math.hypot(snap[0] - rx, snap[1] - ry) >= 0.6:
+            return snap
+    return None
+
+
 def path_crosses_lethal(points, grid, lethal_cost, skip_start_m=0.45):
     """True if a planned path steps onto known cells with cost >= lethal_cost (e.g. NavfnPlanner
     cutting across non-lethal cost 65..90 red slopes in global_costmap). Skips the first
@@ -1093,6 +1266,40 @@ def path_crosses_lethal(points, grid, lethal_cost, skip_start_m=0.45):
                 return True
         traveled += seg
     return False
+
+
+def path_unknown_run_m(points, grid, skip_start_m=0.35):
+    """Longest contiguous stretch (metres) of unknown (`cost < 0`) cells along `points`.
+
+    Because `NavfnPlanner` runs with `allow_unknown: true`, without this check it will plan a
+    straight shortcut off an upper hill plateau across 10-20 m of unmapped (`-1`) cliff air to
+    reach a station or frog on a lower trail instead of following the mapped switchback road.
+    """
+    if grid is None or len(points) < 2:
+        return 0.0
+    step = max(grid.resolution * 0.5, 0.05)
+    traveled = 0.0
+    cur_run = 0.0
+    max_run = 0.0
+    for a, b in zip(points, points[1:]):
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        if seg < 1e-6:
+            continue
+        n = max(1, int(math.ceil(seg / step)))
+        ds = seg / n
+        for k in range(n):
+            u = (k + 0.5) / n
+            traveled += ds
+            if traveled <= skip_start_m:
+                continue
+            c = grid.cost(a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]))
+            if c < 0:
+                cur_run += ds
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                cur_run = 0.0
+    return float(max_run)
 
 
 def path_terrain_cost(points, grid, slope_weight=3.0):

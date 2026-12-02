@@ -28,7 +28,7 @@ terrain_traversability:
     min_range: 0.25
     max_range: 5.0
     max_height_above_robot: 0.45    # robot height ~0.27 m + 0.18 m clearance; ignore overhead branches >= 0.45 m
-    max_depth_below_robot: 2.0
+    max_depth_below_robot: 12.0     # retain lower-hillside / valley-floor hits so steep downhill drop-offs are detected
     self_filter_box: [-0.16, 0.16, -0.13, 0.13, 0.35]   # robot body (x0,x1,y0,y1,zmax) in robot_frame
     footprint_radius: 0.12          # cells under the robot are ground (on the robot's base plane)
     footprint_clear_radius: 0.20    # clamp cost inside chassis disc (strictly > inscribed radius 0.12 + 0.035 m)
@@ -70,6 +70,7 @@ terrain_traversability:
     global_map_length: 110.0        # m, persistent coarse slope-cost grid for Nav2 global_costmap
     global_resolution: 0.20         # m
     global_publish_rate: 2.0        # Hz
-    global_max_cost: 90             # strictly non-lethal (<100); obstacle_layer owns lethal marking & clearing
+    global_max_cost: 90             # single-scan cap (<100); confirmed steep slopes graduate to 100
+    global_lethal_confirm_hits: 4   # updates with lethal slope/drop-off before promoting global cell to 100
     obstacle_cost_threshold: 100    # cells >= this go to ~/obstacles (Nav2 marking)
     ground_cloud_stride: 2          # subsample ~/ground (Nav2 clearing)
