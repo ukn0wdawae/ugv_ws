@@ -217,3 +217,9 @@ navigation_failure_regressions:
     summary: "localization:=slam crashed rtabmap_3d_lidar boolean arg; rviz:=true opened two RViz windows"
     offline_test: "tests/offline/test_launch_and_scripts.py"
     ros_test: "tests/ros/test_launch_resolution.py"
+  - id: fail_nov26_hill_ridge_dropoff_shortcut
+    summary: "Lidar clipped >2 m drops, global_grid capped slopes at 90, and Navfn cut across 15 m of -1 cliff void"
+    offline_test: "tests/offline/test_navigation_failures.py::test_nov26_ridge_cliff_shortcut_vantage_and_tactile_hazard_regressions"
+  - id: fail_dec01_park_homing_22m_and_revisit_cancel
+    summary: "odom-frame global_grid rotated home into -1, next_home_waypoints dropped breadcrumbs when home fit in window, and revisit_lead cancelled on _since_listen_m"
+    offline_test: "tests/offline/test_navigation_failures.py::test_dec01_homing_in_window_unknown_and_revisit_listen_preemption"

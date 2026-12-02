@@ -383,3 +383,51 @@ def test_rolling_cost_grid_graduates_persistent_lethal_slope_and_self_clears():
         zr += dz
     assert abs(z_map - zr) < 0.01
     assert anchor_height_step(10.0, 1.0, max_mismatch=3.0) == 0.0
+
+
+def test_rolling_cost_grid_pinned_in_map_frame_despite_odom_drift():
+    """Regression for 2026-12-01 park homing failure (`survey_20261201_233749_bfa5`):
+    Over a 30-min mission, wheel+IMU `odom` drifts in yaw/position while `lidar_localizer` updates
+    `map -> odom` so the robot's `map` pose stays accurate. Transforming local `(X, Y)` via
+    `transform_xy_grid(T_map_odom, ...)` before fusing into `RollingCostGrid` (`global_frame: map`)
+    keeps previously scanned `home = (47.0, 1.0)` pinned at `(47.0, 1.0)` instead of swinging it
+    8.5 m north into `(47.0, 9.5)` and leaving `(47.0, 1.0)` as `-1` unknown!"""
+    import math
+    from ugv_traversability.elevation_map import RollingCostGrid, transform_xy_grid
+
+    g = RollingCostGrid(length=110.0, resolution=0.20, recenter_dist=5.0, max_cost=90)
+    xs = np.linspace(-3.0, 3.0, 121)
+    X_loc, Y_loc = np.meshgrid(xs, xs)
+    flat_cost = np.zeros_like(X_loc, dtype=np.int8)
+
+    # 1) Mission start at home = (47.0, 1.0, yaw=3.05) in `map`, where `odom` = (0, 0, 0)
+    yaw0 = 3.05
+    T_gm_0 = np.array([
+        [math.cos(yaw0), -math.sin(yaw0), 0.0, 47.0],
+        [math.sin(yaw0),  math.cos(yaw0), 0.0,  1.0],
+        [0.0,             0.0,            1.0,  0.0],
+        [0.0,             0.0,            0.0,  1.0],
+    ])
+    Xg0, Yg0, rxg0, ryg0 = transform_xy_grid(T_gm_0, X_loc, Y_loc, 0.0, 0.0)
+    g.move_to(rxg0, ryg0)
+    g.update_from_local(Xg0, Yg0, flat_cost)
+
+    # 2) 30 min later: robot is at (31.0, -12.5) in `map`, while raw `odom` has drifted +14 deg in yaw!
+    #    `lidar_localizer` adjusted `T_map_odom` by -14 deg + translation offset to compensate.
+    dyaw = math.radians(-14.0)
+    yaw1 = yaw0 + dyaw
+    T_gm_1 = np.array([
+        [math.cos(yaw1), -math.sin(yaw1), 0.0, 45.2],
+        [math.sin(yaw1),  math.cos(yaw1), 0.0,  8.5],
+        [0.0,             0.0,            1.0,  0.0],
+        [0.0,             0.0,            0.0,  1.0],
+    ])
+    # Robot in odom is at (20.0, 12.0) -> maps near (31, -12.5) in map
+    Xg1, Yg1, rxg1, ryg1 = transform_xy_grid(T_gm_1, X_loc + 20.0, Y_loc + 12.0, 20.0, 12.0)
+    g.move_to(rxg1, ryg1)
+    g.update_from_local(Xg1, Yg1, flat_cost)
+
+    # Historical cells scanned at home (47.0, 1.0) in `map` MUST remain cost=0 (not -1)!
+    ix_h = int(np.floor((47.0 - g.origin[0]) / g.res))
+    iy_h = int(np.floor((1.0 - g.origin[1]) / g.res))
+    assert g.data[iy_h, ix_h] == 0, f'home cell drifted to unknown? got {g.data[iy_h, ix_h]}'

@@ -35,6 +35,12 @@ class RollingElevationMap:
     def center(self):
         return self.origin + self.length / 2.0
 
+    def reset(self):
+        self.h.fill(np.nan)
+        self.stamp.fill(-np.inf)
+        self.hits.fill(0)
+        self.origin = None
+
     def cell_centers(self):
         ix = np.arange(self.n)
         xs = self.origin[0] + (ix + 0.5) * self.res
@@ -233,6 +239,11 @@ class RollingCostGrid:
     def center(self):
         return self.origin + self.length / 2.0
 
+    def reset(self):
+        self.data.fill(-1)
+        self.lethal_hits.fill(0)
+        self.origin = None
+
     def move_to(self, x, y):
         snap = lambda v: np.floor(v / self.res) * self.res  # noqa: E731
         new_origin = np.array([snap(x) - self.length / 2.0, snap(y) - self.length / 2.0])
@@ -297,6 +308,25 @@ class RollingCostGrid:
 
         dv[uniq] = out_cost
         return len(uniq)
+
+
+def transform_xy_grid(T_gm, X, Y, rx, ry):
+    """Transform 2D cell-center grids `(X, Y)` and robot `(rx, ry)` from `fixed_frame` (`odom`)
+    into `global_frame` (`map`) via 4x4 homogeneous transform `T_gm` (`map <- odom`).
+
+    Pinning `RollingCostGrid` in `map` frame while keeping the high-resolution `RollingElevationMap`
+    in smooth `odom` frame prevents wheel-odometry drift corrections (`map -> odom`) from rotating
+    or shifting previously explored global cells away from their true world coordinates.
+    """
+    if T_gm is None:
+        return X, Y, float(rx), float(ry)
+    c00, c01, tx = float(T_gm[0, 0]), float(T_gm[0, 1]), float(T_gm[0, 3])
+    c10, c11, ty = float(T_gm[1, 0]), float(T_gm[1, 1]), float(T_gm[1, 3])
+    Xg = c00 * X + c01 * Y + tx
+    Yg = c10 * X + c11 * Y + ty
+    rx_g = c00 * float(rx) + c01 * float(ry) + tx
+    ry_g = c10 * float(rx) + c11 * float(ry) + ty
+    return Xg, Yg, rx_g, ry_g
 
 
 def anchor_height_step(z_map, zr, max_step=0.02, gain=0.25, max_mismatch=3.0):

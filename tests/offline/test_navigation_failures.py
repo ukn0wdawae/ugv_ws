@@ -297,3 +297,54 @@ def test_park_elevated_picnic_table_and_trunk_vantage_selection(ws_root, survey_
     ).read()
     assert 'alternate_side_vantages' in node_src
     assert 'height_class=kind' in node_src
+
+
+def test_dec01_homing_in_window_unknown_and_revisit_listen_preemption(ws_root, survey_cfg):
+    """Regression for 2026-12-01 park run (`survey_20261201_233749_bfa5`, `home_dist_m: 22.1`):
+    1) `traversability.yaml` pins `global_frame: map` (`fixed_frame: odom`) and `traversability_node.py`
+       transforms local `(X, Y)` into `global_frame` via `transform_xy_grid` so `map -> odom` drift
+       corrections never swing historical `home` cells into `-1` unknown.
+    2) `next_home_waypoints` keeps known-free breadcrumbs and `safe_staging_point` even when `home`
+       fits inside the `56x50 m` rolling costmap window, and `return_home_staged` passes
+       `self.good_spots + self.listened` with `max_checks >= 10`.
+    3) `_navigate` only triggers `explore_listen_every_m` (`'LISTEN'`) when `periodic_listen=True`
+       (`explore_step`), never aborting `revisit_lead` after 50 ms when `_since_listen_m >= 8 m`."""
+    import yaml
+
+    trav_cfg = yaml.safe_load(open(
+        os.path.join(ws_root, 'src', 'ugv_main', 'ugv_traversability', 'config', 'traversability.yaml'),
+        encoding='utf-8'))['terrain_traversability']['ros__parameters']
+    assert trav_cfg.get('fixed_frame') == 'odom'
+    assert trav_cfg.get('global_frame') == 'map'
+
+    trav_src = open(
+        os.path.join(ws_root, 'src', 'ugv_main', 'ugv_traversability', 'ugv_traversability', 'traversability_node.py'),
+        encoding='utf-8').read()
+    assert 'transform_xy_grid' in trav_src
+    assert 'gg.header.frame_id = g_frame' in trav_src
+
+    cfg = _cfg(survey_cfg)
+    assert int(cfg.get('home_max_stages', 0)) >= 25
+    # Verify in-window home behind unknown still returns progressive breadcrumbs!
+    g = _world(size=56.0, origin=(3.0, -37.0), res=0.2, fill=-1)
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+    g.data[(X >= 29.0) & (X <= 34.0) & (Y >= -15.0) & (Y <= 11.0)] = 0
+    g.data[(X >= 29.0) & (X <= 49.0) & (Y >= 7.0) & (Y <= 11.0)] = 0
+    bcs = [(42.8, 8.7), (33.0, 8.5), (32.0, -5.0)]
+    cands = sp.next_home_waypoints((31.0, -12.5), (47.0, 1.0), bcs, g, cfg)
+    assert len(cands) >= 3
+    assert any(g.cost(cx, cy) == 0 for cx, cy in cands[1:])
+
+    node_src = open(
+        os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior', 'coqui_survey_node.py'),
+        encoding='utf-8').read()
+    ast.parse(node_src)
+    nav_slice = node_src[node_src.index('def _navigate'):node_src.index('def _publish_slope_cmd')]
+    assert 'periodic_listen and self.listening_for_new_calls' in nav_slice
+    rev_slice = node_src[node_src.index('def revisit_lead'):node_src.index('def revisit_lead') + 1600]
+    assert 'periodic_listen=False' in rev_slice
+    assert 'self._since_listen_m = 0.0' in rev_slice
+    home_slice = node_src[node_src.index('def return_home_staged'):node_src.index('def _run')]
+    assert 'self.listened' in home_slice and 'max_checks=' in home_slice

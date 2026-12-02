@@ -3,7 +3,8 @@
 #   wheel radius 0.040 m, chassis clearance 0.060 m, wheel base 0.171 m, track 0.175 m.
 terrain_traversability:
   ros__parameters:
-    fixed_frame: odom
+    fixed_frame: odom               # smooth continuous frame for the 8x8 m local elevation/step map
+    global_frame: map               # drift-corrected frame for ~/global_grid so old terrain stays pinned in map
     robot_frame: base_footprint
 
     # Inputs. The 16-ch lidar (/scan_cloud) only sees the ground beyond ~0.85 m
