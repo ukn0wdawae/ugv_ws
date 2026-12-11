@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Coqui survey mission: explore an area, find calling Coqui frogs by ear, photograph them, record them.
 
-    EXPLORE      drive between listening stations that cover the survey area (stop and listen at each)
+    EXPLORE      drive over all the drivable ground of the survey area, listening all the time: to frontiers (the edge
+                 of what the costmap has seen) and to drivable ground not heard yet (CoverageMap), standing still to
+                 listen every explore_listen_every_m and at each coverage goal
       -> a call is heard whose bearing does not point at a frog already recorded
     HUNT         triangulate that one frog: stop and listen until IT has been heard from here, then move to the
                  reachable spot that adds the most bearing parallax (chosen from the costmap, checked with
                  Nav2's planner), repeat. Other frogs' calls never move the robot (acoustic_hunt.py)
       -> triangulation converged, or the frog becomes a lead to come back to
     VANTAGE      pick a camera viewpoint around the estimate (free, line of sight on the costmap,
-                 reachable), standoff from the estimated height (on the ground vs perched)
+                 reachable, never farther than photo_max_range_m), standoff from the estimated height (on the ground
+                 vs perched); drive closer first when nothing around the frog has been mapped yet. When no viewpoint
+                 is reachable the photo waits: exploration is pulled toward the frog and the photo is taken as soon
+                 as a viewpoint becomes reachable (or the frog is recorded by ear at the end)
     PHOTO        aim the pan-tilt camera at the estimate, search a few offsets, centre on the frog
     RECORD       append the frog (map xyz + photo) to the survey record, back to EXPLORE
     REVISIT      go back to leads (frogs heard but not located) before calling the area covered
+    RECOVER      no goal can be planned because the costmap has closed in around the robot: clear the costmaps
+    UNSTICK      Nav2 failed 3 goals in a row, or RECOVER did not help: drive back to a place reached before
     HOME         when the area is covered or time is up
 
 Design rules
@@ -21,7 +28,7 @@ Design rules
   * Everything runs on ROS time (sim time in Gazebo).
 
 What it shows in RViz (watching only, nothing reads these back)
-  /coqui_survey/markers   the complete scene (build_scene): area, stations, recorded frogs, the current
+  /coqui_survey/markers   the complete scene (build_scene): area, coverage patches, frogs, the current
                           estimate, the hunt's bearing rays, the Nav2 goal, the camera aim and a status HUD
   /coqui_survey/hearing   one short-lived arrow per bearing heard, coloured by what the mission did with it
   /coqui_survey/photo     the last annotated frog photo
@@ -53,6 +60,7 @@ from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy, qos
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, Imu, PointCloud2
 from std_msgs.msg import String
+from std_srvs.srv import Empty
 from visualization_msgs.msg import Marker, MarkerArray
 import tf2_ros
 
@@ -61,7 +69,7 @@ from . import slope_recovery as sr
 from . import survey_planning as sp
 from .survey_store import SurveyStore, load_known
 from .survey_vision import annotate, detect_coqui
-from .survey_viz import hud_text, ray_segments, station_status
+from .survey_viz import hud_text, ray_segments
 
 
 def yaw_of(q):
@@ -75,34 +83,50 @@ class MissionAbort(Exception):
 PARAMS = {
     # area / coverage
     'survey_area': [20.0, 50.0, -14.0, 14.0],      # xmin, xmax, ymin, ymax in map frame
-    'use_frontiers': True,
     'min_frontier_cells': 4,
     'frontier_min_dist_m': 1.5,
+    'frontier_split_m': 3.0,
     'frontier_handoff_m': 2.0,
     'frontier_commit_m': 2.5,
     'frontier_commit_sec': 8.0,
     'frontier_commit_bonus_m': 3.0,
     'explore_listen_every_m': 8.0,
+    'listen_min_unheard_m2': 15.0,
+    'frontier_resume_radius_m': 2.0,
+    'frontier_switch_ratio': 0.5,
     'frontier_size_weight': 0.15,
     'frontier_heading_penalty_m': 2.0,
     'whisper_bias_m': 5.0,
     'trajectory_cover_step_m': 1.5,
     'moving_cover_radius_m': 3.5,
-    'station_spacing_m': 6.0,
     'cover_radius_m': 7.0,
-    'station_listen_sec': 4.0,
-    'snap_search_m': 2.0,
+    'listen_stop_sec': 4.0,
+    'coverage_res_m': 0.5,
+    'coverage_min_patches': 2,
+    'coverage_size_weight_m': 0.3,
+    'coverage_snap_m': 1.0,
+    'coverage_fail_radius_m': 2.5,
+    'frontier_attract_bonus_m': 4.0,
+    'frontier_min_unheard_m2': 4.0,
+    'frontier_gain_weight_m': 3.0,
     'failed_radius_m': 1.0,
     'failed_retry_sec': 90.0,
+    'failed_backoff_factor': 3.0,
+    'failed_max_attempts': 3,
+    'failed_count_radius_m': 1.5,
+    'plan_fence_margin_m': 0.0,
     'max_cooldown_resets': 2,
     # costmap
     'costmap_topic': '/global_costmap/costmap',
     'traversability_grid_topic': '/terrain_traversability/grid',
     'odom_topic': '/odom',
     'lethal_cost': 65,
+    'path_max_cost': 87,
     'frontier_max_cost': 55,
     'vantage_max_cost': 55,
     'max_unknown_path_m': 1.2,
+    'geofence_margin_m': 0.3,
+    'fence_return_max_sec': 15.0,
     'slope_hazard_radius_m': 0.65,
     'clearance_m': 0.18,
     'terrain_cost_weight': 0.15,
@@ -169,8 +193,12 @@ PARAMS = {
     'standoff_elevated_m': 2.2,
     'elevated_threshold_m': 0.8,
     'vantage_angles': 16,
-    'vantage_extra_radii_m': [0.0, 0.5, 1.0, 2.0],
-    'vantage_fallback_radii_m': [3.0, 4.5, 6.0, 8.0],
+    'vantage_extra_radii_m': [0.0, 0.5, 1.0, 1.6],
+    'photo_max_range_m': 4.0,
+    'approach_max_m': 8.0,
+    'approach_moves': 2,
+    'pending_photo_check_sec': 15.0,
+    'pending_photo_detour_m': 25.0,
     'los_skip_end_m': 0.5,
     'los_cost': 99,
     'no_los_penalty': 10.0,
@@ -188,7 +216,7 @@ PARAMS = {
     'max_mission_sec': 3600.0,
     'return_home': True,
     'home_tolerance_m': 1.2,
-    'home_max_stages': 20,
+    'home_max_stages': 30,
     'output_dir': '/root/ugv_ws/coqui_surveys',
     'run_id': '',
     'resume_survey': '',
@@ -258,6 +286,8 @@ class CoquiSurveyNode(Node):
         self.leads = ah.LeadBook(c)  # frogs heard but not located
         self.heard = {'calls': 0, 'moving': 0, 'no_tf': 0, 'blended': 0, 'near': 0}   # since the last hearing_stats event
         self._explore_goal = None   # frontier being driven to (commitment)
+        self._resume_goal = None    # frontier to drive on to after a listening stop (sp.resume_first)
+        self._listen_check_t = 0.0  # next time a drive checks whether a listening stop would hear anything new
         self._since_listen_m = 0.0  # metres driven since the robot last stood and listened
         self._last_odo_xy = None
 
@@ -270,8 +300,13 @@ class CoquiSurveyNode(Node):
         self.state = 'INIT'
         self.listened = []          # stationary listening spots (full cover_radius_m)
         self.moving_listened = []   # moving pass samples (narrower moving_cover_radius_m)
-        self.impassable_cells = set()  # coverage stations mapped as completely surrounded by steep/lethal terrain
-        self.failed_ts = []         # [(x, y, retry_after_t)] failed exploration goals with cooldown
+        self.cov = None             # sp.CoverageMap of the survey area (created at START)
+        self._cov_seen = (0, 0)     # how many of listened / moving_listened are marked heard in self.cov
+        self.pending_photos = []    # frogs located whose photo waits for a reachable viewpoint (see defer_photo)
+        self.plan_rejects = {}      # why plan_length refused goals since the last report: planner/endpoint/geofence/...
+        # failed goals: cooldown failed_retry_sec, x failed_backoff_factor on each repeat, dropped after max attempts
+        self.failures = sp.FailureBook(c['failed_retry_sec'], c['failed_backoff_factor'], c['failed_max_attempts'],
+                                       c['failed_count_radius_m'], c['failed_radius_m'])
         self.cooldown_resets = 0
         self.good_spots = []        # places Nav2 has driven the robot to successfully
         self.last_flat_pose = None  # most recent (x, y, z, yaw) where IMU tilt <= slope_flat_deg
@@ -325,6 +360,10 @@ class CoquiSurveyNode(Node):
                                                callback_group=self.cb)
         self.clear_local = self.create_client(ClearEntireCostmap, '/local_costmap/clear_entirely_local_costmap',
                                               callback_group=self.cb)
+        self.clear_trav_local = self.create_client(Empty, '/terrain_traversability/clear_local',
+                                                   callback_group=self.cb)
+        self.clear_trav_global = self.create_client(Empty, '/terrain_traversability/clear_global',
+                                                    callback_group=self.cb)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=self.cb)
         self.planner = ActionClient(self, ComputePathToPose, 'compute_path_to_pose', callback_group=self.cb)
         self.create_timer(1.0, self._viz_timer_cb, callback_group=self.cb)
@@ -354,7 +393,7 @@ class CoquiSurveyNode(Node):
                  and abs(wz) <= float(self.cfg['stationary_max_wz'])
                  and abs(self.imu_wz) <= float(self.cfg['stationary_max_wz']))
         if still:
-            if self._stationary_since is None:
+            if self._stationary_since is None and t > 0.0:
                 self._stationary_since = t
         else:
             self._stationary_since = None
@@ -381,7 +420,7 @@ class CoquiSurveyNode(Node):
 
     def _safety_timer_cb(self):
         """Continuous 10 Hz mission-wide safety monitor (runs in EVERY state, not just Nav2 goals)."""
-        if not self.mission_active or not self.cfg.get('safety_monitor_enabled', True):
+        if not self.mission_active or not self.cfg.get('safety_monitor_enabled', True) or not self._clock_ready():
             return
         if self.safety_abort_reason is not None:
             self._emergency_stop()
@@ -608,7 +647,7 @@ class CoquiSurveyNode(Node):
 
     def _hearing_stats_cb(self):
         """Once a minute in events.jsonl: what the microphones gave the mission (is the robot deaf while driving?)."""
-        if not self.mission_active:
+        if not self.mission_active or not self._clock_ready():
             return
         with self.lock:
             st, self.heard = self.heard, {k: 0 for k in self.heard}
@@ -617,6 +656,9 @@ class CoquiSurveyNode(Node):
     # ======================================================================================= helpers
     def now(self):
         return self.get_clock().now().nanoseconds * 1e-9
+
+    def _clock_ready(self):
+        return (not self.get_parameter('use_sim_time').value) or self.get_clock().now().nanoseconds > 0
 
     def sleep(self, sec, abort_on_call=False):
         end = self.now() + sec
@@ -654,7 +696,7 @@ class CoquiSurveyNode(Node):
             return
         self.state_pub.publish(String(data=json.dumps(info)))
         self.get_logger().info(f'[{s}] ' + ', '.join(f'{k}={v}' for k, v in info.items() if k not in ('state', 't')))
-        hud = dict(info, listen_s=self.cfg['station_listen_sec']) if s == 'LISTEN' else dict(info)
+        hud = dict(info, listen_s=self.cfg['listen_stop_sec']) if s == 'LISTEN' else dict(info)
         self.publish_markers(hud_state=s, hud_info=hud, hud_since=self.now())   # RViz status HUD
 
     def time_left(self):
@@ -684,20 +726,32 @@ class CoquiSurveyNode(Node):
         g.use_start = False
         h = self._wait(self.planner.send_goal_async(g), 10.0)
         if h is None or not h.accepted:
-            return None
+            return self._plan_rejected('planner')
         r = self._wait(h.get_result_async(), 15.0)
         if r is None or r.status != GoalStatus.STATUS_SUCCEEDED or not r.result.path.poses:
-            return None
+            return self._plan_rejected('planner')
         pts = [(p.pose.position.x, p.pose.position.y) for p in r.result.path.poses]
         if math.hypot(pts[-1][0] - x, pts[-1][1] - y) > 0.6:   # planner tolerance landed elsewhere
-            return None
+            return self._plan_rejected('endpoint')
+        # plans stay inside the area (plan_fence_margin_m), so the controller's corner cutting has the whole
+        # geofence_margin_m before a drive is stopped (with both at 0.3 it had 5 cm: forest run 5 crossed at 48.87)
+        area = self.cfg['survey_area']
+        if sp.path_leaves_area(pts, area, float(self.cfg['plan_fence_margin_m']), sp.outside_area_m(pts[0], area)):
+            return self._plan_rejected('geofence')
         g_map = self.grid()
-        if sp.path_crosses_lethal(pts, g_map, self.cfg['lethal_cost']):
-            return None
+        # Nav2 never plans through obstacles; this catches steep slopes and drop-offs it may still cut across
+        # (90 until confirmed lethal), not the inflation it is allowed to pass at > the robot's inscribed radius
+        if sp.path_crosses_lethal(pts, g_map, int(self.cfg['path_max_cost'])):
+            return self._plan_rejected('steep')
         max_unk = float(self.cfg.get('max_unknown_path_m', 1.2))
         if max_unk > 0.0 and sp.path_unknown_run_m(pts, g_map) > max_unk:
-            return None
+            return self._plan_rejected('unknown')
         return sp.path_terrain_cost(pts, g_map, self.cfg['path_slope_weight'])
+
+    def _plan_rejected(self, why):
+        """Count why plan_length refused a goal (logged with goals_unreachable / home_stuck events)."""
+        self.plan_rejects[why] = self.plan_rejects.get(why, 0) + 1
+        return None
 
     def best_reachable(self, candidates, extra_cost=None, fast_accept=False, max_checks=None):
         """candidates: [(x, y, ...)] in preference order. Plans to the first `max_checks` (default
@@ -721,11 +775,15 @@ class CoquiSurveyNode(Node):
         return best if best else (None, None)
 
     def _active_failed(self):
-        now = self.now()
-        return [(x, y) for x, y, until in self.failed_ts if now < until]
+        return self.failures.active(self.now())
 
     def _mark_failed(self, pt):
-        self.failed_ts.append((float(pt[0]), float(pt[1]), self.now() + self.cfg['failed_retry_sec']))
+        """Leave pt out for a while (longer each time it fails again); returns the cooldown, inf once dropped."""
+        cool = self.failures.mark(pt, self.now())
+        if math.isinf(cool):
+            self.store.log_event('goal_dropped', t=round(self.now(), 1), at=[round(pt[0], 2), round(pt[1], 2)],
+                                 failures=self.failures.failures_near(pt))
+        return cool
 
     def _weak_rays(self):
         """Recent passive bearings [(origin_xy, bearing_rad, snr)] not pointing at known/suppressed frogs."""
@@ -795,6 +853,8 @@ class CoquiSurveyNode(Node):
             return
         if stationary:
             self.listened.append((p[0], p[1]))
+            if not self.good_spots or math.hypot(p[0] - self.good_spots[-1][0], p[1] - self.good_spots[-1][1]) >= 0.5:
+                self.good_spots.append((p[0], p[1]))
             self._last_cover_xy = (p[0], p[1])
             self._since_listen_m = 0.0
             return
@@ -837,6 +897,12 @@ class CoquiSurveyNode(Node):
 
     def _navigate(self, x, y, yaw, abort_on_call, handoff_frontier=False, periodic_listen=False):
         self._check_safety_abort()
+        area, fence = self.cfg['survey_area'], float(self.cfg['geofence_margin_m'])
+        p_pre = self.pose(quiet=True)
+        if p_pre is not None and sp.outside_area_m(p_pre, area) > 0.5 * fence:
+            # never start a Nav2 goal from beyond the fence: the controller may first roll on outward before it
+            # turns (forest run 4 fell off the terrain edge that way, 0.1 m farther out with every new goal)
+            self.return_inside_fence(goal=(x, y))
         g = NavigateToPose.Goal()
         g.pose = self._goal_pose(x, y, yaw)
         h = self._wait(self.nav.send_goal_async(g), 10.0)
@@ -850,6 +916,9 @@ class CoquiSurveyNode(Node):
         t_end = t_start + self.cfg['nav_goal_timeout_sec']
         self.slope_detector.reset_motion()
         p_start = self.pose(quiet=True)
+        # the limit never grows with the start: a start just outside (within half the margin) gets 5 cm, no more,
+        # so goal after goal cannot ratchet the robot outward
+        fence_limit = max(fence, 0.0 if p_start is None else sp.outside_area_m(p_start, area)) + 0.05
         while rclpy.ok() and not res_f.done():
             self._check_safety_abort()
             p = self.pose(quiet=True)
@@ -878,10 +947,23 @@ class CoquiSurveyNode(Node):
                 if self.pending_call is not None:
                     self._cancel_active_nav()
                     return 'CALL'
-                if periodic_listen and self.listening_for_new_calls and \
+                if periodic_listen and self.listening_for_new_calls and now_t >= self._listen_check_t and \
                         self._since_listen_m >= self.cfg['explore_listen_every_m']:
-                    self._cancel_active_nav()
-                    return 'LISTEN'
+                    # stop only where a listen hears ground not heard yet; crossing heard ground it drives on
+                    self._listen_check_t = now_t + 1.0
+                    if self.listen_worthwhile(p, self.cfg['listen_min_unheard_m2']):
+                        self._cancel_active_nav()
+                        return 'LISTEN'
+            if p is not None and sp.outside_area_m(p, area) > fence_limit:
+                # Nav2's replanning or the controller carried the robot out of the survey area: stop before the
+                # ground it has no measurement of (beyond the area it may be a void) and let the caller pick again
+                self._cancel_active_nav()
+                self.store.log_event('geofence', t=round(now_t, 1), at=[round(p[0], 2), round(p[1], 2)],
+                                     goal=[round(x, 2), round(y, 2)])
+                self.get_logger().warn(f'left the survey area at ({p[0]:.2f}, {p[1]:.2f}): stopping this goal')
+                self.return_inside_fence(goal=(x, y))
+                self._count_nav_failure(p_start)
+                return 'FAILED'
             if handoff_frontier and p is not None and now_t - t_start > 0.8:
                 dist_goal = math.hypot(x - p[0], y - p[1])
                 driven = 0.0 if p_start is None else math.hypot(p[0] - p_start[0], p[1] - p_start[1])
@@ -894,7 +976,7 @@ class CoquiSurveyNode(Node):
                     return 'HANDOFF'
             if now_t > t_end:
                 self._cancel_active_nav()
-                self.nav_fail_streak += 1
+                self._count_nav_failure(p_start)
                 return 'TIMEOUT'
             time.sleep(0.05)
         self._active_nav_handle = None
@@ -910,14 +992,70 @@ class CoquiSurveyNode(Node):
                 return ('SLOPE_STALL', 'capsized')
             if self.cfg['slope_recovery_enabled'] and self.slope_detector.is_steep():
                 return ('SLOPE_STALL', 'nav_failed_on_slope')
-            self.nav_fail_streak += 1
+            self._count_nav_failure(p_start)
         return 'SUCCEEDED' if ok else 'FAILED'
+
+    def _count_nav_failure(self, p_start):
+        """A failed goal counts toward UNSTICK only when the robot hardly moved trying to reach it: a robot that drove
+        1 m or more is not stuck, the goal was just bad (the caller leaves that goal out)."""
+        p = self.pose(quiet=True)
+        if p_start is not None and p is not None and math.hypot(p[0] - p_start[0], p[1] - p_start[1]) >= 1.0:
+            self.nav_fail_streak = 0
+            self.good_spots.append((p[0], p[1]))
+            return
+        self.nav_fail_streak += 1
 
     def _publish_slope_cmd(self, vx, wz):
         msg = Twist()
         msg.linear.x = float(vx)
         msg.angular.z = float(wz)
         self.slope_cmd_pub.publish(msg)
+
+    def return_inside_fence(self, goal=None):
+        """Drive back into the survey area with direct velocity commands (sp.fence_return_cmd: forward or reverse,
+        whichever turns less) when Nav2 has carried the robot beyond the geofence. Nav2 is not used for this: its
+        costmap only knows the void past the terrain edge as unknown ground. Returns True once inside."""
+        self._cancel_active_nav()
+        area = self.cfg['survey_area']
+        p0 = self.pose(quiet=True)
+        if p0 is None:
+            return False
+        self.store.log_event('fence_return', t=round(self.now(), 1), at=[round(p0[0], 2), round(p0[1], 2)],
+                             out_m=round(sp.outside_area_m(p0, area), 2),
+                             goal=None if goal is None else [round(goal[0], 2), round(goal[1], 2)])
+        self.get_logger().warn(f'beyond the geofence at ({p0[0]:.2f}, {p0[1]:.2f}): driving back into the area')
+        for _ in range(3):   # let any lingering Nav2 command clear before driving /cmd_vel_nav
+            self._publish_slope_cmd(0.0, 0.0)
+            time.sleep(0.05)
+        t0 = self.now()
+        prog_xy, prog_t = (p0[0], p0[1]), t0
+        done = False
+        try:
+            while rclpy.ok() and self.now() - t0 < float(self.cfg['fence_return_max_sec']):
+                self._check_safety_abort()
+                p = self.pose(quiet=True)
+                if p is None:
+                    time.sleep(0.06)
+                    continue
+                vx, wz, done = sp.fence_return_cmd(p, area)
+                if done:
+                    break
+                if math.hypot(p[0] - prog_xy[0], p[1] - prog_xy[1]) >= 0.05 or abs(wz) > 0.2:
+                    prog_xy, prog_t = (p[0], p[1]), self.now()
+                elif self.now() - prog_t > 4.0:
+                    break   # blocked (collision monitor, wedged): let the caller choose another goal
+                self._publish_slope_cmd(vx, wz)
+                time.sleep(0.066)
+        finally:
+            for _ in range(3):
+                self._publish_slope_cmd(0.0, 0.0)
+                time.sleep(0.05)
+        p = self.pose(quiet=True)
+        if not done and p is not None:
+            done = sp.inside_depth_m(p, area) >= 0.0
+        self.store.log_event('fence_return_end', t=round(self.now(), 1), inside=bool(done),
+                             at=None if p is None else [round(p[0], 2), round(p[1], 2)])
+        return done
 
     def slope_descent(self, reason='slope_stall', bad_goal=None):
         """IMU-guided slow downhill descent when skid-steer turning stalls on a steep slope.
@@ -1115,10 +1253,68 @@ class CoquiSurveyNode(Node):
             return True
         return False
 
+    def unstick_escape(self, target_xy=None):
+        """Back (or pull) ~0.35-0.45 m away from an immediate bumper obstacle using direct /cmd_vel_nav
+        commands (still guarded by velocity_smoother and collision_monitor's velocity-aware FootprintApproach)
+        before handing recovery back to Nav2. Returns True if the robot moved >= 0.15 m clear."""
+        p0 = self.pose(quiet=True)
+        if p0 is None:
+            return False
+        plan = sp.unstick_escape_plan(
+            p0, self.grid(), area=self.cfg['survey_area'], target_xy=target_xy,
+            obs_cost=self.cfg['path_max_cost'], clearance=self.cfg['clearance_m'])
+        if plan is None:
+            return False
+        self.get_logger().info(
+            f"[UNSTICK] escaping bumper lock: vx={plan['vx']:+.2f} m/s, wz={plan['wz']:+.2f} rad/s "
+            f"for {plan['dist_m']:.2f} m from ({p0[0]:.2f}, {p0[1]:.2f})")
+        for _ in range(3):
+            self._publish_slope_cmd(0.0, 0.0)
+            time.sleep(0.05)
+        t0 = self.now()
+        prog_xy, prog_t = (p0[0], p0[1]), t0
+        area = self.cfg['survey_area']
+        try:
+            while rclpy.ok() and self.now() - t0 < 5.0:
+                self._check_safety_abort()
+                if self.cfg['slope_recovery_enabled'] and self.slope_detector.is_steep():
+                    break
+                p = self.pose(quiet=True)
+                if p is None:
+                    time.sleep(0.06)
+                    continue
+                if sp.inside_depth_m(p, area) < 0.15:
+                    break
+                if math.hypot(p[0] - p0[0], p[1] - p0[1]) >= plan['dist_m']:
+                    break
+                if math.hypot(p[0] - prog_xy[0], p[1] - prog_xy[1]) >= 0.04:
+                    prog_xy, prog_t = (p[0], p[1]), self.now()
+                elif self.now() - prog_t > 2.2:
+                    break
+                self._publish_slope_cmd(plan['vx'], plan['wz'])
+                time.sleep(0.06)
+        finally:
+            for _ in range(3):
+                self._publish_slope_cmd(0.0, 0.0)
+                time.sleep(0.05)
+        p_end = self.pose(quiet=True) or p0
+        moved = math.hypot(p_end[0] - p0[0], p_end[1] - p0[1])
+        self.store.log_event('unstick_escape', t=round(self.now(), 1),
+                             start=[round(p0[0], 2), round(p0[1], 2)],
+                             end=[round(p_end[0], 2), round(p_end[1], 2)],
+                             moved_m=round(moved, 2), vx=plan['vx'], wz=plan['wz'])
+        if moved >= 0.15:
+            self.nav_fail_streak = 0
+            if self.clear_local.wait_for_service(timeout_sec=1.5):
+                self._wait(self.clear_local.call_async(ClearEntireCostmap.Request()), 3.0)
+            self.sleep(0.6)
+            return True
+        return False
+
     def unstick(self):
         """After repeated Nav2 failures: if tilted steeply, descend downhill to flat ground via IMU;
-        otherwise drive back (with Nav2) to the most recent place the robot reached before.
-        Raises MissionAbort if that fails too."""
+        otherwise back clear of any immediate bumper obstacle and drive back (with Nav2) to a recent
+        place the robot reached before. Raises MissionAbort if that fails too."""
         self._cancel_active_nav()
         self._check_safety_abort()
         p = self.pose()
@@ -1130,9 +1326,13 @@ class CoquiSurveyNode(Node):
                 return
         back = [s for s in reversed(self.good_spots) if math.hypot(s[0] - p[0], s[1] - p[1]) > 0.8]
         self.set_state('UNSTICK', fails=self.nav_fail_streak, at=[round(p[0], 2), round(p[1], 2)])
+        escaped = self.unstick_escape(target_xy=back[0] if back else None)
+        p = self.pose(quiet=True) or p
         for spot in back[:3]:
             if self.navigate(spot[0], spot[1], math.atan2(spot[1] - p[1], spot[0] - p[0]), 'unstick') == 'SUCCEEDED':
                 return
+        if escaped:
+            return
         raise MissionAbort(f'stuck at ({p[0]:.2f}, {p[1]:.2f}): Nav2 cannot move the robot')
 
     def dump_costmap(self, tag):
@@ -1152,6 +1352,9 @@ class CoquiSurveyNode(Node):
 
     def clear_costmaps(self, include_global=False):
         """Clear local costmap (and only optionally global as a true last resort so frontiers survive)."""
+        trav_cli = self.clear_trav_global if include_global else self.clear_trav_local
+        if trav_cli.wait_for_service(timeout_sec=1.0):
+            self._wait(trav_cli.call_async(Empty.Request()), 3.0)
         clients = (self.clear_local, self.clear_global) if include_global else (self.clear_local,)
         for cli in clients:
             if cli.wait_for_service(timeout_sec=2.0):
@@ -1175,6 +1378,10 @@ class CoquiSurveyNode(Node):
             self._cancel_active_nav()
             self._emergency_stop()
             self.get_logger().error(f'mission aborted: {e}')
+            try:
+                self.finish_pending_photos(try_visit=False)   # located frogs are kept, by ear only
+            except Exception as e2:
+                self.get_logger().warn(f'pending photos not recorded: {e2!r}')
             self.store.set_mission(result=f'aborted: {e}')
             try:
                 self.set_state('DONE', result=f'aborted: {e}')
@@ -1195,6 +1402,7 @@ class CoquiSurveyNode(Node):
         tol = float(self.cfg.get('home_tolerance_m', 1.2))
         max_stages = int(self.cfg.get('home_max_stages', 20))
         home_failed = []
+        global_cleared = False
         for stage in range(max_stages):
             if not rclpy.ok():
                 break
@@ -1205,28 +1413,54 @@ class CoquiSurveyNode(Node):
             d_home = math.hypot(self.home[0] - p[0], self.home[1] - p[1])
             if d_home <= tol:
                 return True, round(d_home, 2)
-            breadcrumbs = list(self.good_spots) + list(self.listened)
+            breadcrumbs = list(self.good_spots) + [
+                s for s in self.listened
+                if all(math.hypot(s[0] - g[0], s[1] - g[1]) > 0.5 for g in self.good_spots)
+            ]
             cands = sp.next_home_waypoints(
                 (p[0], p[1]), (self.home[0], self.home[1]), breadcrumbs, self.grid(), self.cfg,
                 failed=home_failed)
-            goal, _ = self.best_reachable(cands, max_checks=12)
+            self.plan_rejects = {}
+            goal, _ = self.best_reachable(cands, max_checks=14)
             if goal is None:
                 self.clear_costmaps(include_global=False)
-                goal, _ = self.best_reachable(cands, max_checks=12)
+                cands = sp.next_home_waypoints(
+                    (p[0], p[1]), (self.home[0], self.home[1]), breadcrumbs, self.grid(), self.cfg,
+                    failed=home_failed)
+                goal, _ = self.best_reachable(cands, max_checks=14)
+            if goal is None and not global_cleared:
+                # obstacle marks the global costmap keeps from far away (vegetation seen at 4-5 m, misregistered
+                # ground) can wall off the way back; forget them once (real obstacles are re-marked within 5 m)
+                self.dump_costmap('home_stuck')
+                self.store.log_event('home_stuck', t=round(self.now(), 1), at=[round(p[0], 2), round(p[1], 2)],
+                                     candidates=len(cands), why=self.plan_rejects)
+                global_cleared = True
+                self.clear_costmaps(include_global=True)
+                self.sleep(2.0)
+                cands = sp.next_home_waypoints(
+                    (p[0], p[1]), (self.home[0], self.home[1]), breadcrumbs, self.grid(), self.cfg,
+                    failed=home_failed)
+                goal, _ = self.best_reachable(cands, max_checks=14)
             if goal is None:
+                self.store.log_event('home_failed', t=round(self.now(), 1), at=[round(p[0], 2), round(p[1], 2)],
+                                     why=self.plan_rejects)
                 break
             is_final = math.hypot(goal[0] - self.home[0], goal[1] - self.home[1]) < 0.5
             yaw = self.home[3] if is_final else math.atan2(goal[1] - p[1], goal[0] - p[0])
+            home_start = (p[0], p[1])
             res = self.navigate(goal[0], goal[1], yaw, 'home' if is_final else f'home stage {stage + 1}')
             if res != 'SUCCEEDED':
                 home_failed.append(goal)
+            elif not is_final:
+                home_failed.append(home_start)
         p = self.pose(quiet=True)
         final_d = math.hypot(self.home[0] - p[0], self.home[1] - p[1]) if p is not None else float('inf')
         return (final_d <= tol), (round(final_d, 2) if math.isfinite(final_d) else None)
 
     def _run(self):
         self.set_state('WAIT_FOR_NAV2')
-        while rclpy.ok() and (self.pose(quiet=True) is None or self.grid_msg is None
+        while rclpy.ok() and (not self._clock_ready()
+                              or self.pose(quiet=True) is None or self.grid_msg is None
                               or not self.nav.wait_for_server(timeout_sec=1.0)
                               or not self.planner.wait_for_server(timeout_sec=1.0)):
             time.sleep(0.5)
@@ -1249,15 +1483,16 @@ class CoquiSurveyNode(Node):
         self.home = self.pose()
         now_t = self.now()
         for s_name in ('imu', 'costmap', 'traversability', 'tf'):
-            if s_name not in self.safety.sensor_stamps:
-                self.safety.record_sensor(s_name, now_t)
+            self.safety.record_sensor(s_name, now_t)
         self.mission_active = True
         self.good_spots.append((self.home[0], self.home[1]))
-        self.cells = sp.coverage_cells(self.cfg['survey_area'], self.cfg['station_spacing_m'])
+        self.cov = sp.CoverageMap(self.cfg['survey_area'], float(self.cfg['coverage_res_m']))
         self.store.set_mission(start_pose=[round(v, 3) for v in self.home], result='running')
-        self.set_state('START', home=[round(v, 2) for v in self.home[:2]], stations_to_cover=len(self.cells))
+        area = self.cfg['survey_area']
+        self.set_state('START', home=[round(v, 2) for v in self.home[:2]],
+                       area_m2=round((area[1] - area[0]) * (area[3] - area[2])))
 
-        self.listen_at_station()
+        self.listen_stop()
         while rclpy.ok() and self.time_left() > 0:
             self._check_safety_abort()
             if self.pending_call is not None:
@@ -1265,17 +1500,16 @@ class CoquiSurveyNode(Node):
                 continue
             if not self.explore_step():
                 break
+        self.update_coverage(self.grid())
+        drivable_m2, heard_m2 = self.cov.stats()
+        left_m2 = drivable_m2 - heard_m2
         if self.time_left() <= 0:
             result = 'time limit'
-        elif self.failed_ts and any(
-            c not in self.impassable_cells and not sp.is_cell_covered(
-                c, self.listened, self.cfg['cover_radius_m'],
-                self.moving_listened, self.cfg['moving_cover_radius_m'])
-            for c in self.cells
-        ):
-            result = 'no reachable stations left'
+        elif left_m2 >= 1.0:
+            result = f'area covered ({left_m2:.0f} m2 of drivable ground seen but not reachable)'
         else:
             result = 'area covered'
+        self.finish_pending_photos(try_visit=self.time_left() > 0)
         if self.leads.leads:
             result = f'{result} ({len(self.leads.leads)} frogs heard but not located)'
         self._cancel_active_nav()
@@ -1286,16 +1520,19 @@ class CoquiSurveyNode(Node):
                 result = f'{result} (return home failed, {home_dist_m:.1f} m from home)'
         self.mission_active = False
         self.store.set_mission(result=result, duration_s=round(self.now() - self.t_start, 1),
-                               frogs_found=len(self.store.frogs), stations_listened=len(self.listened),
+                               frogs_found=len(self.store.frogs), listening_stops=len(self.listened),
+                               drivable_m2=round(drivable_m2), heard_m2=round(heard_m2),
+                               heard_pct=round(self.cov.heard_pct(), 1),
                                returned_home=returned_home, home_dist_m=home_dist_m)
         self.set_state('DONE', result=result)
 
     # ------------------------------------------------------------------------------------- explore
-    def listen_at_station(self):
+    def listen_stop(self):
+        """Stand and listen for listen_stop_sec (standing bearings are the only ones that give positions)."""
         p = self.pose()
         self.set_state('LISTEN', at=[round(p[0], 1), round(p[1], 1)])
         self.listening_for_new_calls = True
-        heard = not self.sleep(self.cfg['station_listen_sec'], abort_on_call=True)
+        heard = not self.sleep(self.cfg['listen_stop_sec'], abort_on_call=True)
         if not heard:
             self._check_passive_trigger()
             heard = self.pending_call is not None
@@ -1303,15 +1540,78 @@ class CoquiSurveyNode(Node):
             self._record_cover_pose(p, stationary=True)
             self.publish_markers()
 
+    def listen_worthwhile(self, p, min_m2):
+        """True when at least min_m2 of the ground within cover_radius_m of p is not known blocked and has not been
+        heard yet (unseen ground counts: it may be drivable), so standing and listening at p adds to the survey."""
+        if self.cov is None or p is None:
+            return True
+        self.update_coverage(self.grid())
+        return self.cov.unheard_area_near((p[0], p[1]), self.cfg['cover_radius_m']) >= float(min_m2)
+
+    def update_coverage(self, grid):
+        """Fold the costmap and the places listened from since the last call into self.cov."""
+        if self.cov is None:
+            return
+        if grid is not None:
+            self.cov.update(grid, int(self.cfg['lethal_cost']))
+        n_st, n_mv = self._cov_seen
+        for xy in self.listened[n_st:]:
+            self.cov.mark_heard(xy, self.cfg['cover_radius_m'])
+        for xy in self.moving_listened[n_mv:]:
+            self.cov.mark_heard(xy, self.cfg['moving_cover_radius_m'])
+        self._cov_seen = (len(self.listened), len(self.moving_listened))
+
+    def exploration_goals(self, p, grid, failed):
+        """Frontiers that can still add to the survey and goals that bring drivable ground not heard yet into earshot,
+        best first: [(x, y, kind)] with kind 'frontier' or 'coverage'."""
+        now = self.now()
+        cands = []
+        if grid is not None:
+            fr = sp.frontier_candidates((p[0], p[1]), p[3], self.cfg['survey_area'], grid, failed, self.cfg,
+                                        weak_rays=self._weak_rays(), coverage=self.cov,
+                                        useful_radius=self.cfg['cover_radius_m'], known=self.known,
+                                        prev_goal=self._explore_goal,
+                                        attractors=[e['pos'][:2] for e in self.pending_photos])
+            cands += [(score, xy, 'frontier') for score, xy, _ in fr]
+        cv = sp.coverage_goals((p[0], p[1]), p[3], self.cov, grid, now, self.cfg, known=self.known,
+                               breadcrumbs=self.good_spots)
+        fr_r = float(self.cfg['failed_radius_m'])
+        cands += [(score, xy, 'coverage') for score, xy, _ in cv
+                  if all(math.hypot(xy[0] - f[0], xy[1] - f[1]) >= fr_r for f in failed)]
+        cands.sort(key=lambda c: c[0])
+        return [(xy[0], xy[1], kind) for _, xy, kind in cands]
+
+    def _goal_failed(self, goal, kind):
+        """Nav2 could not plan to or reach `goal`: leave that ground out for a while (sp.FailureBook backoff)."""
+        cool = self._mark_failed(goal)
+        if kind == 'coverage' and self.cov is not None:
+            self.cov.mark_unreachable(goal, self.cfg['coverage_fail_radius_m'], self.now() + cool)
+
+    def boxed_in(self, p, grid):
+        """True when no plan reaches even free ground 1.2-2.2 m around the robot: the costmap has closed in on it
+        (that, not a far goal Nav2 cannot reach, is what RECOVER and UNSTICK are for)."""
+        if grid is None:
+            return False
+        pts = []
+        for r in (1.2, 2.2):
+            for k in range(8):
+                a = p[3] + 2 * math.pi * k / 8
+                x, y = p[0] + r * math.cos(a), p[1] + r * math.sin(a)
+                if grid.is_free(x, y, self.cfg['clearance_m'], self.cfg['lethal_cost'], allow_unknown=False):
+                    pts.append((x, y))
+        if not pts:
+            return True
+        pts.sort(key=lambda c: abs(sp.wrap(math.atan2(c[1] - p[1], c[0] - p[0]) - p[3])))
+        return all(self.plan_length(c[0], c[1]) is None for c in pts[:4])
+
     def explore_step(self):
-        """Continuous frontier exploration with fallback to uncovered listening stations.
-        Returns False when the survey area is covered."""
+        """Drive over the drivable ground of the survey area (frontiers + coverage goals, listening all the time).
+        Returns False when every drivable patch the robot can reach has been heard."""
         self._check_safety_abort()
         if self.nav_fail_streak >= 3:
             self.unstick()
         p = self.pose()
         grid = self.grid()
-        failed = self._active_failed()
         self.listening_for_new_calls = True
 
         # A frog heard nearby but not located is worth a short detour before driving on
@@ -1319,32 +1619,28 @@ class CoquiSurveyNode(Node):
         if near_leads:
             self.revisit_lead(near_leads[0])
             return True
+        # A located frog whose photo had to wait: go now if a viewpoint has become reachable
+        if self.try_pending_photos(p):
+            return True
 
-        # Retire stations whose entire snap_search_m neighbourhood has been mapped as impassable cliff/boulder
-        if grid is not None:
-            for c in self.cells:
-                if c not in self.impassable_cells and sp.is_station_impassable(c, grid, self.cfg):
-                    self.impassable_cells.add(c)
-
-        # Check remaining uncovered stations so we know when the full survey box is covered
-        all_st_cands = sp.station_candidates(
-            (p[0], p[1]), self.cells, self.listened, self.cfg['cover_radius_m'],
-            failed, grid, self.cfg, known=self.known,
-            moving_listened=self.moving_listened, moving_cover_radius=self.cfg['moving_cover_radius_m'],
-            impassable=self.impassable_cells)
-        if not all_st_cands:
-            # Distinguish truly covered vs every remaining uncovered station stuck in cooldown!
-            uncovered_any = sp.station_candidates(
-                (p[0], p[1]), self.cells, self.listened, self.cfg['cover_radius_m'],
-                [], grid, self.cfg, known=self.known,
-                moving_listened=self.moving_listened, moving_cover_radius=self.cfg['moving_cover_radius_m'],
-                impassable=self.impassable_cells)
-            if uncovered_any and self.cooldown_resets < int(self.cfg.get('max_cooldown_resets', 2)):
+        self.update_coverage(grid)
+        failed = self._active_failed()
+        cands = self.exploration_goals(p, grid, failed)
+        if self._resume_goal is not None:   # back from a listening stop: drive on to the same frontier
+            cands = sp.resume_first(cands, (p[0], p[1]), self._resume_goal,
+                                    float(self.cfg['frontier_resume_radius_m']), float(self.cfg['frontier_switch_ratio']))
+            self._resume_goal = None
+        if not cands:
+            now = self.now()
+            if (self.failures.retryable(now) or self.cov.any_unreachable(now)) and \
+                    self.cooldown_resets < int(self.cfg.get('max_cooldown_resets', 2)):
+                # what is left was unreachable a while ago: the costmap may have changed since, try it once more
+                # (places that failed failed_max_attempts times stay dropped)
                 self.cooldown_resets += 1
-                self.failed_ts.clear()
-                self.get_logger().warn(
-                    f'All {len(uncovered_any)} remaining stations were in cooldown; clearing cooldowns '
-                    f'({self.cooldown_resets}/{self.cfg["max_cooldown_resets"]}) and refreshing local costmap')
+                self.failures.reset()
+                self.cov.clear_unreachable()
+                self.get_logger().warn(f'only ground Nav2 could not reach is left: trying it again '
+                                       f'({self.cooldown_resets}/{self.cfg["max_cooldown_resets"]})')
                 self.clear_costmaps(include_global=False)
                 return True
             self._cancel_active_nav()
@@ -1354,82 +1650,75 @@ class CoquiSurveyNode(Node):
                 self.revisit_lead(leads[0])
                 return True
             return False
-        st_cands = [c for c in all_st_cands if grid is None or grid.inside(*c[0])]
 
-        # 1) Primary: industry-standard continuous frontier exploration (biased toward Tier-1 whispers)
-        goal, L, mode = None, None, 'station'
-        if self.cfg['use_frontiers'] and grid is not None:
-            fr_cands = sp.frontier_candidates((p[0], p[1]), p[3], self.cfg['survey_area'], grid, failed,
-                                              self.cfg, weak_rays=self._weak_rays(),
-                                              uncovered_xy=[c for _, c in all_st_cands],
-                                              cover_radius=self.cfg['cover_radius_m'],
-                                              known=self.known, prev_goal=self._explore_goal)
-            if fr_cands:
-                fr_goals = [xy for _, xy, _ in fr_cands]
-                (goal, L) = self.best_reachable(fr_goals, fast_accept=True)
-                if goal is not None:
-                    mode = 'frontier'
-
-        # 2) Fallback: uncovered listening stations (projecting onto rolling-window edge if outside grid)
-        goals = [(g[0], g[1]) for g, _ in st_cands]
-        if not goals and grid is not None:
-            tx, ty = all_st_cands[0][0]
-            dx, dy = tx - p[0], ty - p[1]
-            d = max(math.hypot(dx, dy), 1e-6)
-            step_r = min(d, 0.4 * min(grid.width, grid.height) * grid.resolution)
-            gx, gy = p[0] + dx * step_r / d, p[1] + dy * step_r / d
-            snapped = grid.nearest_free(gx, gy, self.cfg['clearance_m'], self.cfg['lethal_cost'], 4.0)
-            goals = [snapped] if snapped is not None else [(gx, gy)]
+        goal, L = self.best_reachable(cands, fast_accept=True)
         if goal is None:
-            (goal, L) = self.best_reachable(goals, fast_accept=True)
-        if goal is None:
-            # If the robot is boxed into lethal slope cells on a steep hillside, descend to flat ground
-            # immediately via IMU rather than trying to replan back uphill.
             self._cancel_active_nav()
             if self.cfg['slope_recovery_enabled'] and self.slope_detector.is_steep():
                 if self.slope_descent(reason='boxed_in_on_slope'):
                     return True
-            # every candidate failed to plan: first suspect the local costmap around the robot, not the area
-            self.dump_costmap('stations_unreachable')
-            self.set_state('RECOVER', reason='no station plannable', candidates=len(goals))
-            self.clear_costmaps(include_global=False)
-            (goal, L) = self.best_reachable(goals)
-            if goal is None and len(self.good_spots) > 1:
-                try:
-                    self.unstick()
-                except MissionAbort:
-                    pass
-                (goal, L) = self.best_reachable(goals)
-        if goal is None:
-            # Only mark the single closest candidate failed (never bulk-fail 16 stations in 10 s when boxed in!)
-            if goals:
-                self._mark_failed(goals[0])
-            self.nav_fail_streak += 1
-            self.store.log_event('stations_unreachable', goals=[list(map(lambda v: round(v, 2), gg))
-                                                                for gg in goals[:self.cfg['plan_check_max']]])
+            if self.boxed_in(p, grid):
+                self.dump_costmap('boxed_in')
+                self.set_state('RECOVER', reason='costmap closed in around the robot', candidates=len(cands))
+                self.clear_costmaps(include_global=False)
+                if self.boxed_in(self.pose(), self.grid()) and len(self.good_spots) > 1:
+                    try:
+                        self.unstick()
+                    except MissionAbort:
+                        self.clear_costmaps(include_global=True)
+                return True
+            # the robot can move: these goals cannot be reached from here; the next ones get their turn
+            tried = cands[:int(self.cfg['plan_check_max'])]
+            for c in tried:
+                self._goal_failed(c[:2], c[2])
+            self.store.log_event('goals_unreachable', t=round(self.now(), 1),
+                                 goals=[[round(c[0], 2), round(c[1], 2), c[2]] for c in tried], why=self.plan_rejects)
+            self.plan_rejects = {}
             return True
 
-        self.set_state('EXPLORE', mode=mode, goal=[round(goal[0], 1), round(goal[1], 1)], path_m=round(L, 1),
-                       uncovered=len(all_st_cands))
+        kind = goal[2]
+        self.set_state('EXPLORE', mode=kind, goal=[round(goal[0], 1), round(goal[1], 1)], path_m=round(L, 1),
+                       heard_pct=round(self.cov.heard_pct()))
         yaw = math.atan2(goal[1] - p[1], goal[0] - p[0])
-        self._explore_goal = (goal[0], goal[1]) if mode == 'frontier' else None
-        res = self.navigate(goal[0], goal[1], yaw, mode, abort_on_call=True,
-                            handoff_frontier=(mode == 'frontier'), periodic_listen=True)
-        if res in ('CALL', 'HANDOFF'):
+        self._explore_goal = (goal[0], goal[1]) if kind == 'frontier' else None
+        res = self.navigate(goal[0], goal[1], yaw, kind, abort_on_call=True,
+                            handoff_frontier=(kind == 'frontier'), periodic_listen=True)
+        if res == 'CALL':
             return True
         if res == 'LISTEN':   # it has been driving for a while: stand and listen (the only bearings good for positions)
-            self.listen_at_station()
+            self.listen_stop()
+            if kind == 'frontier':
+                self._resume_goal = (goal[0], goal[1])
+            return True
+        if kind == 'frontier' and res in ('HANDOFF', 'SUCCEEDED') and self.frontier_unseeable(goal):
+            # at the frontier and the ground past it is still unseen (a hollow, the far side of a bush, the edge
+            # of the terrain): the sensors will not see more from here, so listen here once; that hears the ground
+            # around it and the frontier stops being worth another trip
+            self._cancel_active_nav()
+            self.listen_stop()
+            return True
+        if res == 'HANDOFF':
             return True
         if res == 'SUCCEEDED':
-            if mode == 'frontier':
+            if kind == 'frontier':
                 self._record_cover_pose(self.pose(quiet=True), stationary=False)
             else:
-                self.listen_at_station()
+                self.listen_stop()
         else:
             self._explore_goal = None
-            self._mark_failed(goal)
-            self.store.log_event('station_failed', mode=mode, goal=[round(goal[0], 2), round(goal[1], 2)], result=res)
+            self._goal_failed(goal[:2], kind)
+            self.store.log_event('goal_failed', mode=kind, goal=[round(goal[0], 2), round(goal[1], 2)], result=res)
         return True
+
+    def frontier_unseeable(self, goal):
+        """The robot is at (or handing off from) the frontier `goal` and there is still unseen ground right next to it
+        that a listening stop here would hear."""
+        q = self.pose(quiet=True)
+        if q is None or math.hypot(goal[0] - q[0], goal[1] - q[1]) > float(self.cfg['frontier_handoff_m']) + 0.5:
+            return False
+        if not sp.frontier_still_unknown((goal[0], goal[1]), self.grid(), 1.2):
+            return False
+        return self.listen_worthwhile(q, self.cfg['frontier_min_unheard_m2'])
 
     def revisit_lead(self, lead):
         """Go and listen near a frog that was heard but not located. A call from it starts a normal hunt."""
@@ -1571,92 +1860,213 @@ class CoquiSurveyNode(Node):
                                   [round(float(v), 4) for v in o[2]] + [round(float(o[3]), 1)] for o in obs])
         self.pending_call = None
         self.recent_doa = []
-        recorded = False
+        status = None
         if outcome.startswith('converged') and tri is not None:
-            recorded, why = self.visit_and_photograph(tracker, steps, self.now() - t0)
+            status, why = self.visit_and_photograph(tracker, steps, self.now() - t0)
             tri = tracker.triangulate() or tri
-            if not recorded:
+            if status == 'rejected':
                 outcome = f'rejected ({why})'
                 if why in ('photo_contradicts_open_ground', 'unseen_and_not_heard_at_the_viewpoint'):
                     self.rejected_fixes.append(tuple(tri['pos']))
+            elif status == 'deferred':
+                outcome = f'located, photo deferred ({why})'
+        located = status in ('recorded', 'deferred')
         if tracker is not None:
-            self.listened += ah.coverage_places(tracker.places, recorded)
-        if recorded:
+            self.listened += ah.coverage_places(tracker.places, located)
+        if status == 'recorded':
             self.leads.resolve_near(self.store.frogs[-1]['pos'], self.cfg['known_frog_radius_m'])
-        else:
-            a_o = (float(anchor[1][0]), float(anchor[1][1]))
-            a_b = math.atan2(float(anchor[2][1]), float(anchor[2][0]))
-            self.suppressed.append((self.now() + self.cfg['suppress_bearing_sec'], a_o, a_b))
-            if outcome != 'already recorded frog':
-                if tracker is None:
-                    r = min(max(sp.implied_range_m(anchor[3], self.cfg), 2.0), self.cfg['nominal_range_max_m'])
-                    est, spread = (a_o[0] + r * math.cos(a_b), a_o[1] + r * math.sin(a_b)), 0.4 * r
-                else:
-                    est, spread = tracker.estimate_xy(), 3.0 if tri is None else tri['uncertainty_m']
-                ld = self.leads.note(anchor, est, spread, self.now(), outcome)
-                self.store.log_event('lead', t=round(self.now(), 1), id=ld['id'], attempts=ld['attempts'],
-                                     pos=[round(v, 2) for v in ld['pos']], spread_m=round(ld['spread_m'], 2), why=outcome)
+        elif status == 'deferred':
+            self.leads.resolve_near(tri['pos'], self.cfg['known_frog_radius_m'])
             self.set_state('HUNT_END', outcome=outcome)
+        else:
+            self._not_located(anchor, tracker, tri, outcome)
         self.store.set_unresolved(self.leads.records())
         self.publish_markers(estimate=None, rays=None, anchor=None)   # RViz: this hunt is over
         self.listening_for_new_calls = True
 
+    def _not_located(self, anchor, tracker, tri, outcome):
+        """The hunt (or a photo visit) did not record its frog: stop reacting to that bearing for a while and remember
+        the frog as a lead to come back to."""
+        a_o = (float(anchor[1][0]), float(anchor[1][1]))
+        a_b = math.atan2(float(anchor[2][1]), float(anchor[2][0]))
+        self.suppressed.append((self.now() + self.cfg['suppress_bearing_sec'], a_o, a_b))
+        if outcome != 'already recorded frog':
+            if tracker is None:
+                r = min(max(sp.implied_range_m(anchor[3], self.cfg), 2.0), self.cfg['nominal_range_max_m'])
+                est, spread = (a_o[0] + r * math.cos(a_b), a_o[1] + r * math.sin(a_b)), 0.4 * r
+            else:
+                est, spread = tracker.estimate_xy(), 3.0 if tri is None else tri['uncertainty_m']
+            ld = self.leads.note(anchor, est, spread, self.now(), outcome)
+            self.store.log_event('lead', t=round(self.now(), 1), id=ld['id'], attempts=ld['attempts'],
+                                 pos=[round(v, 2) for v in ld['pos']], spread_m=round(ld['spread_m'], 2), why=outcome)
+        self.set_state('HUNT_END', outcome=outcome)
+
     # -------------------------------------------------------------------------------- vantage/photo
     def visit_and_photograph(self, tracker, steps, hunt_s):
-        """Drive to a viewpoint, listen there, photograph. Returns (recorded, why)."""
-        st = tracker.triangulate()
-        est = st['pos']
+        """Drive to a viewpoint within photo_max_range_m, listen there, photograph, record.
+        Returns ('recorded' | 'rejected' | 'deferred', why). 'deferred': no viewpoint is reachable yet; the frog is
+        kept in self.pending_photos (and masked like a recorded one) until one is."""
+        vantage, vantage_los = self.reach_viewpoint(tracker)
+        if vantage is None:
+            self.defer_photo(tracker, steps, hunt_s)
+            return 'deferred', f'no reachable viewpoint within {self.cfg["photo_max_range_m"]:.1f} m yet'
+        return self.photograph_and_record(tracker, vantage, vantage_los, steps, hunt_s)
+
+    def reach_viewpoint(self, tracker, approach=True):
+        """Drive to a camera viewpoint around the fix, never farther than photo_max_range_m from it. While nothing
+        around the frog is mapped (or nothing mapped is reachable) drive to the reachable seen-free spot nearest to it
+        (approach_points, at most approach_moves times) so the sensors map its surroundings.
+        Returns (vantage description, line of sight on the costmap) or (None, False)."""
+        est = tracker.triangulate()['pos']
         p = self.pose()
         kind = sp.classify_frog_height(est[2], self.ground_z(est[0], est[1]), p[2], self.cfg['elevated_threshold_m'])
         self.set_state('VANTAGE', est=[round(v, 2) for v in est], height=kind)
-        vantage, vantage_los, failed_v, staged = 'not reached', False, [], False
         v_max_cost = int(self.cfg.get('vantage_max_cost', self.cfg['lethal_cost']))
-        for attempt in range(4):
+        max_r = float(self.cfg['photo_max_range_m'])
+        failed_v, moves = [], 0
+        for attempt in range(6):
             self._check_safety_abort()
             p = self.pose()
             grid = self.grid()
             kind = sp.classify_frog_height(est[2], self.ground_z(est[0], est[1]), p[2], self.cfg['elevated_threshold_m'])
+            # where the robot stands may already be a viewpoint (after an approach move)
+            d_here = math.hypot(est[0] - p[0], est[1] - p[1])
+            los_here = kind == 'elevated' or grid is None or not grid.line_blocked(
+                (p[0], p[1]), (est[0], est[1]), int(self.cfg.get('los_cost', self.cfg['lethal_cost'])),
+                skip_start=self.cfg['clearance_m'], skip_end=self.cfg['los_skip_end_m'])
+            if attempt > 0 and self.cfg['keepout_m'] <= d_here <= max_r and los_here:
+                return 'reached', True
             cands = sp.vantage_candidates(est, (p[0], p[1]), kind, grid, self.cfg,
                                           allow_unknown=False, known=self.known, max_cost=v_max_cost)
             cands = [c for c in cands if all(math.hypot(c[1][0] - f[0], c[1][1] - f[1]) > 0.5 for f in failed_v)]
-            if not cands and not staged:
-                # nothing around the frog has been seen yet: approach to the closest already-seen safe ground first
-                staged = True
-                snap = sp.safe_staging_point(
-                    (p[0], p[1]), (est[0], est[1]), grid, self.cfg,
-                    known=self.known, min_standoff=self.cfg['standoff_ground_m'] + 1.4)
-                if snap is not None:
-                    self.set_state('VANTAGE', step='staging', goal=[round(snap[0], 2), round(snap[1], 2)])
-                    self.navigate(snap[0], snap[1], math.atan2(est[1] - snap[1], est[0] - snap[0]), 'staging')
-                self.sleep(2.0)
+            if cands:
+                pts = [(v[0], v[1], v[2], los, r) for _, v, r, los in cands]
+                goal, L = self.best_reachable(
+                    pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'], max_checks=6)
+                if goal is not None:
+                    self.set_state('VANTAGE', attempt=attempt + 1, goal=[round(goal[0], 2), round(goal[1], 2)],
+                                   line_of_sight=goal[3], path_m=round(L, 1))
+                    label = f'viewpoint {attempt + 1}' + ('' if goal[3] else ' (no line of sight)')   # RViz only
+                    if self.navigate(goal[0], goal[1], goal[2], label) == 'SUCCEEDED':
+                        return 'reached' + ('' if goal[3] else ' (no clear line of sight on costmap)'), bool(goal[3])
+                    failed_v.append(goal)
+                    continue
+            if not approach or moves >= int(self.cfg['approach_moves']):
+                break
+            moves += 1
+            app = [a for a in sp.approach_points(est[:2], (p[0], p[1]), grid, self.cfg, known=self.known)
+                   if math.hypot(a[0] - p[0], a[1] - p[1]) > 1.0
+                   and math.hypot(a[0] - est[0], a[1] - est[1]) < d_here - 0.5]
+            goal, L = self.best_reachable(
+                app, extra_cost=lambda c, rank: 1.5 * math.hypot(c[0] - est[0], c[1] - est[1]), max_checks=8)
+            if goal is None:
+                break
+            self.set_state('VANTAGE', step='approach', goal=[round(goal[0], 2), round(goal[1], 2)],
+                           path_m=round(L, 1))
+            self.navigate(goal[0], goal[1], math.atan2(est[1] - goal[1], est[0] - goal[0]), 'approach')
+            self.sleep(1.5)     # let the costmap fill in around the frog
+        self.dump_costmap('vantage_unreachable')
+        return None, False
+
+    def defer_photo(self, tracker, steps, hunt_s, entry=None):
+        """Keep a located frog for a later photo. It is masked like a recorded frog (its calls start no hunt) and pulls
+        exploration toward it; try_pending_photos takes the photo once a viewpoint is reachable."""
+        tri = tracker.triangulate()
+        p = self.pose(quiet=True)
+        if entry is None:
+            entry = {'tracker': tracker, 'steps': steps, 'hunt_s': hunt_s, 'attempts': 0,
+                     'known': {'id': f'photo_pending_{len(self.pending_photos) + 1}', 'pos': list(tri['pos']),
+                               'source_level_db': tri.get('source_level_db'), 'visually_confirmed': False,
+                               'photo_pending': True}}
+            self.pending_photos.append(entry)
+        entry['pos'] = list(tri['pos'])
+        entry['known']['pos'] = list(tri['pos'])
+        entry['attempts'] += 1
+        entry['t_try'] = self.now()
+        entry['xy_try'] = (p[0], p[1]) if p is not None else (float('nan'), float('nan'))
+        if all(k is not entry['known'] for k in self.known):
+            self.known.append(entry['known'])
+        self.store.log_event('photo_deferred', t=round(self.now(), 1), pos=[round(v, 2) for v in tri['pos']],
+                             attempts=entry['attempts'])
+        self.publish_markers()
+
+    def _release_pending(self, entry):
+        """Take a pending frog out of self.known (so its calls reach the viewpoint listening) and out of the list."""
+        self.known = [k for k in self.known if k is not entry['known']]
+        self.pending_photos = [e for e in self.pending_photos if e is not entry]
+
+    def visit_pending(self, entry, approach=True):
+        """Try to photograph a pending frog now. Returns True when it was recorded or rejected (no longer pending)."""
+        self._release_pending(entry)
+        tracker = entry['tracker']
+        vantage, los = self.reach_viewpoint(tracker, approach=approach)
+        if vantage is None:
+            self.defer_photo(tracker, entry['steps'], entry['hunt_s'], entry=entry)
+            return False
+        status, why = self.photograph_and_record(tracker, vantage, los, entry['steps'], entry['hunt_s'])
+        if status == 'recorded':
+            self.leads.resolve_near(self.store.frogs[-1]['pos'], self.cfg['known_frog_radius_m'])
+        else:
+            tri = tracker.triangulate()
+            if why in ('photo_contradicts_open_ground', 'unseen_and_not_heard_at_the_viewpoint'):
+                self.rejected_fixes.append(tuple(tri['pos']))
+            self._not_located(tracker.anchor, tracker, tri, f'rejected ({why})')
+        self.store.set_unresolved(self.leads.records())
+        return True
+
+    def try_pending_photos(self, p):
+        """While exploring: photograph a pending frog as soon as a viewpoint within range is reachable by a path of at
+        most pending_photo_detour_m. Checked again after pending_photo_check_sec or 3 m of driving."""
+        now = self.now()
+        grid = self.grid()
+        v_max_cost = int(self.cfg.get('vantage_max_cost', self.cfg['lethal_cost']))
+        for entry in list(self.pending_photos):
+            moved = math.hypot(p[0] - entry['xy_try'][0], p[1] - entry['xy_try'][1])
+            if now - entry['t_try'] < float(self.cfg['pending_photo_check_sec']) and moved < 3.0:
+                continue
+            entry['t_try'], entry['xy_try'] = now, (p[0], p[1])
+            est = entry['pos']
+            kind = sp.classify_frog_height(est[2], self.ground_z(est[0], est[1]), p[2], self.cfg['elevated_threshold_m'])
+            others = [k for k in self.known if k is not entry['known']]
+            cands = sp.vantage_candidates(est, (p[0], p[1]), kind, grid, self.cfg, allow_unknown=False,
+                                          known=others, max_cost=v_max_cost)
+            if not cands:
                 continue
             pts = [(v[0], v[1], v[2], los, r) for _, v, r, los in cands]
-            (goal, L) = self.best_reachable(pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'])
-            if goal is None:
-                # Frog sits on an unreachable mid-cliff / deep thicket: widen search to safe known-free stand-off
-                # on the nearest trail/ridge (`allow_unknown=False`, never diving blindly into unseen `-1` cliff!)
-                fb_radii = self.cfg.get('vantage_fallback_radii_m', [3.0, 4.5, 6.0, 8.0])
-                fb_cands = sp.vantage_candidates(
-                    est, (p[0], p[1]), kind, grid, self.cfg,
-                    allow_unknown=False, known=self.known, extra_radii=fb_radii, max_cost=v_max_cost)
-                fb_cands = [c for c in fb_cands
-                            if all(math.hypot(c[1][0] - f[0], c[1][1] - f[1]) > 0.5 for f in failed_v)]
-                fb_pts = [(v[0], v[1], v[2], los, r) for _, v, r, los in fb_cands]
-                (goal, L) = self.best_reachable(
-                    fb_pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'])
-            if goal is None:
-                self.dump_costmap('vantage_unreachable')
-                break
-            self.set_state('VANTAGE', attempt=attempt + 1, goal=[round(goal[0], 2), round(goal[1], 2)],
-                           line_of_sight=goal[3], path_m=round(L, 1))
-            label = f'viewpoint {attempt + 1}' + ('' if goal[3] else ' (no line of sight)')   # RViz only
-            if self.navigate(goal[0], goal[1], goal[2], label) == 'SUCCEEDED':
-                vantage_los = bool(goal[3])
-                vantage = 'reached' + ('' if vantage_los else ' (no clear line of sight on costmap)')
-                break
-            failed_v.append(goal)
+            goal, L = self.best_reachable(pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'])
+            if goal is None or L > float(self.cfg['pending_photo_detour_m']):
+                continue
+            self._cancel_active_nav()
+            self.listening_for_new_calls = False
+            self.visit_pending(entry, approach=False)
+            self.listening_for_new_calls = True
+            return True
+        return False
+
+    def finish_pending_photos(self, try_visit=True):
+        """End of the survey: one last full attempt per pending frog (approach included), then record what is still
+        out of reach by ear only, without a photo (it was located; a photo from far away shows nothing)."""
+        for entry in list(self.pending_photos):
+            if try_visit and rclpy.ok() and self.time_left() > 0:
+                self.listening_for_new_calls = False
+                if self.visit_pending(entry):
+                    continue
+            self._release_pending(entry)
+            tracker = entry['tracker']
+            x, y, z, kind = self.frog_point(tracker.triangulate())
+            shot = {'found': False, 'img': None, 'bbox': None, 'est': (x, y, z), 'kind': kind}
+            vantage = f'not reached (no viewpoint within {self.cfg["photo_max_range_m"]:.1f} m reachable)'
+            recorded, why = self.record(tracker, shot, vantage, False, None, entry['steps'], entry['hunt_s'])
+            if not recorded:
+                self._not_located(tracker.anchor, tracker, tracker.triangulate(), f'rejected ({why})')
+        self.store.set_unresolved(self.leads.records())
+
+    def photograph_and_record(self, tracker, vantage, vantage_los, steps, hunt_s):
+        """At the viewpoint: listen, photograph (and step around an elevated frog once if it is heard but not seen),
+        record. Returns ('recorded' | 'rejected', why)."""
+        v_max_cost = int(self.cfg.get('vantage_max_cost', self.cfg['lethal_cost']))
         self.wait_still()
-        heard = self.listen_at_viewpoint(tracker, self.cfg['vantage_listen_sec']) if vantage.startswith('reached') else None
+        heard = self.listen_at_viewpoint(tracker, self.cfg['vantage_listen_sec'])
         self.set_state('PHOTO', vantage=vantage, heard_here=heard)
         shot = self.photograph(tracker, vantage)
         if not shot['found'] and heard == 0:
@@ -1664,8 +2074,7 @@ class CoquiSurveyNode(Node):
             heard = self.listen_at_viewpoint(tracker, self.cfg['vantage_confirm_sec'], enough=2)
             if heard:
                 shot = self.photograph(tracker, vantage)
-        if (not shot['found'] and shot.get('kind') == 'elevated'
-                and vantage.startswith('reached') and heard):
+        if not shot['found'] and shot.get('kind') == 'elevated' and heard:
             # Elevated frog (bark perch or tabletop) confirmed acoustically right here, yet occluded from
             # this azimuth by the trunk or near lip: step around to the opposite side once for a clear photo.
             p_cur = self.pose()
@@ -1673,8 +2082,6 @@ class CoquiSurveyNode(Node):
             alt_cands = sp.alternate_side_vantages(
                 est_ref, (p_cur[0], p_cur[1]), 'elevated', self.grid(), self.cfg,
                 known=self.known, max_cost=v_max_cost)
-            alt_cands = [c for c in alt_cands
-                         if all(math.hypot(c[1][0] - f[0], c[1][1] - f[1]) > 0.5 for f in failed_v)]
             alt_pts = [(v[0], v[1], v[2], los, r) for _, v, r, los in alt_cands]
             alt_goal, alt_L = self.best_reachable(
                 alt_pts, extra_cost=lambda c, rank: 0.0 if c[3] else self.cfg['no_los_penalty'])
@@ -1688,7 +2095,9 @@ class CoquiSurveyNode(Node):
                     shot2 = self.photograph(tracker, alt_vantage)
                     if shot2['found']:
                         shot, vantage, vantage_los = shot2, alt_vantage, alt_los
-        return self.record(tracker, shot, vantage, vantage_los, None if heard is None else heard > 0, steps, hunt_s)
+        recorded, why = self.record(tracker, shot, vantage, vantage_los, None if heard is None else heard > 0,
+                                    steps, hunt_s)
+        return ('recorded' if recorded else 'rejected'), why
 
     def wait_still(self):
         """Nav2 reports a goal as reached while the robot is still turning (about 1 rad/s): wait until it stands."""
@@ -1812,6 +2221,8 @@ class CoquiSurveyNode(Node):
         p = self.pose()
         accept, accept_reason = sp.should_accept_record(st, found, vantage, vantage_los, self.grid(), self.cfg,
                                                         heard_near=heard_near, height_class=kind)
+        if accept and not found and str(vantage).startswith('not reached'):
+            accept_reason = 'acoustic_only_no_viewpoint'
         if not accept:
             self.get_logger().warn(
                 f'Rejecting unconfirmed frog fix at {[round(float(v), 2) for v in est]} '
@@ -1899,23 +2310,17 @@ class CoquiSurveyNode(Node):
         """Plain-data snapshot of the scene for build_scene() (called with viz_lock held)."""
         c, v = self.cfg, self.viz
         home = getattr(self, 'home', None)
-        cells = getattr(self, 'cells', None) or []
-        # failed goals are station goals, snapped up to snap_search_m away from their cell centre
-        stations = station_status(
-            cells, list(self.listened), c['cover_radius_m'], self._active_failed(),
-            c['failed_radius_m'] + c['snap_search_m'],
-            moving_listened=list(self.moving_listened),
-            moving_cover_radius=c['moving_cover_radius_m'],
-            impassable=set(self.impassable_cells),
-        )
+        cov = getattr(self, 'cov', None)
+        patches = [] if cov is None else cov.patches(self.now())
         t_start = getattr(self, 't_start', None)
         if t_start is None:
             mission_s = 0.0
         else:   # the clock stops when the mission is done
             mission_s = (v['hud_since'] if v['hud_state'] == 'DONE' else self.now()) - t_start
-        covered = sum(1 for s in stations if s[2] == 'covered')
-        hud = hud_text(v['hud_state'], v['hud_info'], len(self.store.frogs), mission_s, covered, len(cells))
-        return {'area': c['survey_area'], 'z': home[2] if home else None, 'stations': stations,
+        hud = hud_text(v['hud_state'], v['hud_info'], len(self.store.frogs), mission_s,
+                       None if cov is None else cov.heard_pct())
+        return {'area': c['survey_area'], 'z': home[2] if home else None, 'patches': patches,
+                'patch_size': None if cov is None else cov.res,
                 'frogs': list(self.known), 'estimate': v['estimate'], 'rays': v['rays'], 'anchor': v['anchor'],
                 'goal': v['goal'], 'aim': v['aim'], 'hud': hud, 'base_frame': self.bf}
 
@@ -1954,15 +2359,15 @@ GOAL_RGB = (0.2, 0.5, 1.0)
 ANCHOR_RGBA = (1.0, 1.0, 1.0, 0.9)
 AIM_RGBA = (1.0, 0.6, 0.1, 0.9)
 RAY_RGBA = {'inlier': (0.1, 1.0, 0.2, 0.9), 'outlier': (1.0, 0.25, 0.2, 0.6), 'pending': (1.0, 0.6, 0.1, 0.9)}
-STATION_RGBA = {'covered': (0.6, 0.6, 0.6, 0.5), 'open': (0.55, 0.8, 1.0, 0.35), 'unreachable': (1.0, 0.25, 0.2, 0.6)}
+PATCH_RGBA = {'heard': (0.6, 0.6, 0.6, 0.35), 'open': (0.55, 0.8, 1.0, 0.45), 'unreachable': (1.0, 0.25, 0.2, 0.5)}
 HEARING_RGBA = {'new': (0.0, 0.9, 1.0, 0.9), 'hunt': (1.0, 0.6, 0.1, 0.9), 'ignored': (0.6, 0.6, 0.6, 0.5)}
 
 
 def build_scene(data, stamp, gf):
     """The complete /coqui_survey/markers scene from plain data (no node needed): DELETEALL first, then every
     marker, all in frame gf except the HUD. data keys, all optional:
-      area [xmin, xmax, ymin, ymax] and stations [(x, y, 'covered'|'open'|'unreachable')], drawn at
-      z (the ground height; None before the start: not drawn), frogs [survey records], estimate (pos,
+      area [xmin, xmax, ymin, ymax] and coverage patches [(x, y, 'heard'|'open'|'unreachable')] of patch_size m,
+      drawn at z (the ground height; None before the start: not drawn), frogs [survey records], estimate (pos,
       uncertainty_m), rays [(start, end, 'inlier'|'outlier'|'pending')], anchor (origin, dir),
       goal (x, y, yaw, label), aim (from xyz, to xyz), hud [lines] drawn above the robot in base_frame."""
     ma = MarkerArray()
@@ -1989,21 +2394,28 @@ def build_scene(data, stamp, gf):
             area.points = [Point(x=x, y=y, z=z) for x, y in
                            ((xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax), (xmin, ymin))]
             ma.markers.append(area)
-        for i, (x, y, status) in enumerate(data.get('stations') or []):
-            s = mk('stations', i, Marker.CYLINDER, STATION_RGBA.get(status, STATION_RGBA['open']), (0.6, 0.6, 0.05))
-            s.pose.position = Point(x=float(x), y=float(y), z=z + 0.05)
-            ma.markers.append(s)
+        size = 0.9 * float(data.get('patch_size') or 0.5)
+        by_status = {}
+        for x, y, status in data.get('patches') or []:
+            by_status.setdefault(status if status in PATCH_RGBA else 'open', []).append((x, y))
+        for i, status in enumerate(('heard', 'open', 'unreachable')):   # one CUBE_LIST per colour
+            if by_status.get(status):
+                m = mk('coverage', i, Marker.CUBE_LIST, PATCH_RGBA[status], (size, size, 0.02))
+                m.points = [Point(x=float(x), y=float(y), z=z + 0.03) for x, y in by_status[status]]
+                ma.markers.append(m)
     for i, f in enumerate(data.get('frogs') or []):
         try:
             pos = pt(f['pos'])
         except (KeyError, IndexError, TypeError, ValueError):   # malformed record from a resumed survey file
             continue
         seen = bool(f.get('visually_confirmed'))
-        s = mk('frogs', i, Marker.SPHERE, FROG_PHOTO_RGBA if seen else FROG_ACOUSTIC_RGBA, (0.35, 0.35, 0.35))
+        pending = bool(f.get('photo_pending'))
+        rgba = FROG_PHOTO_RGBA if seen else (ESTIMATE_RGB + (0.9,) if pending else FROG_ACOUSTIC_RGBA)
+        s = mk('frogs', i, Marker.SPHERE, rgba, (0.35, 0.35, 0.35))
         s.pose.position = pos
         t = mk('frog_labels', i, Marker.TEXT_VIEW_FACING, WHITE, (0.0, 0.0, 0.20))
         t.pose.position = Point(x=pos.x, y=pos.y, z=pos.z + 0.38)
-        note, kind = ('photo' if seen else 'no photo'), f.get('height_class')
+        note, kind = ('photo' if seen else ('photo pending' if pending else 'no photo')), f.get('height_class')
         t.text = f"{f.get('id', 'frog')}\n" + (f'{kind}, {note}' if kind else note)
         ma.markers += [s, t]
     est_pos = None

@@ -7,7 +7,7 @@ Directly covers every row of the Failure Cases audit table:
   - 20:04: false frog rejected when open-ground clear-LOS photo is empty + tighter masking cone
   - 21:09: frog goes quiet mid-hunt (keeps tight 4 cm fix, rejects loose 4.8 m fix)
   - 13:48: goal timeout increments nav_fail_streak (triggers unstick)
-  - 20:04: boxed-in early cooldown loop (does not terminate mission when stations are in cooldown)
+  - 20:04: boxed-in early cooldown loop (does not terminate mission when the goals left are in cooldown)
   - moving vs stationary acoustic coverage radius
   - narrow bush gap, behind trunk, inside bush, perched frog hunts
 """
@@ -54,7 +54,7 @@ def test_staged_return_home_beyond_rolling_window(survey_cfg):
 
 
 def test_recorded_frog_keepout_zone(survey_cfg):
-    """Regression for 20:04 (pinned 0.29 m from frog 6): stations, frontiers, baseline steps, and
+    """Regression for 20:04 (pinned 0.29 m from frog 6): coverage goals, approach points, baseline steps, and
     vantages must stay >= frog_keepout_m clear of every already-recorded frog."""
     cfg = _cfg(survey_cfg)
     ko = float(cfg['frog_keepout_m'])
@@ -63,10 +63,14 @@ def test_recorded_frog_keepout_zone(survey_cfg):
     g = _world(size=20.0, origin=(-10.0, -10.0), res=0.1, fill=0)
     g.data[:, 120:] = -1  # unknown east -> frontier near x=2.0
 
-    # 1) Station centered right on frog 6 is skipped
-    st = sp.station_candidates((-3.0, 0.0), [(0.0, 0.0), (0.2, 0.1), (4.0, 0.0)],
-                               [], 2.0, [], g, cfg, known=known)
-    assert all(math.hypot(goal[0], goal[1]) >= ko for goal, _ in st)
+    # 1) Unheard ground right around frog 6 gets no coverage goal inside its keepout
+    cov = sp.CoverageMap([-9.0, 9.0, -9.0, 9.0], 0.5)
+    cov.update(g, int(cfg['lethal_cost']))
+    cov.mark_heard((-6.0, 0.0), 5.0)
+    cg = sp.coverage_goals((-3.0, 0.0), 0.0, cov, g, 0.0, cfg, known=known, per_cluster=3)
+    assert cg and all(math.hypot(xy[0], xy[1]) >= ko for _, xy, _ in cg)
+    ap = sp.approach_points((1.4, 0.0), (-3.0, 0.0), g, cfg, known=known)
+    assert ap and all(math.hypot(x, y) >= ko for x, y in ap)
 
     # 2) Baseline steps toward another frog never land inside frog 6 keepout
     steps = sp.baseline_step_candidates((-1.2, 0.0), (5.0, 0.0), [(-1.2, 0.0)], g, cfg, known=known)
@@ -151,9 +155,22 @@ def test_moving_vs_stationary_coverage_radius(survey_cfg):
     r_stat = float(cfg['cover_radius_m'])
     r_mov = float(cfg['moving_cover_radius_m'])
     assert r_mov < r_stat and r_mov <= 4.0
-    assert not sp.is_cell_covered((5.5, 0.0), [], r_stat, moving_listened=[(0.0, 0.0)], moving_cover_radius=r_mov)
-    assert sp.is_cell_covered((5.5, 0.0), [(0.0, 0.0)], r_stat, moving_listened=[], moving_cover_radius=r_mov)
-    assert sp.is_cell_covered((2.5, 0.0), [], r_stat, moving_listened=[(0.0, 0.0)], moving_cover_radius=r_mov)
+    res = float(cfg['coverage_res_m'])
+    g = _world(size=20.0, origin=(-10.0, -10.0), res=0.1, fill=0)
+
+    def heard_at(x, y, standing, driving):
+        cov = sp.CoverageMap([-9.0, 9.0, -9.0, 9.0], res)
+        cov.update(g, int(cfg['lethal_cost']))
+        for xy in standing:
+            cov.mark_heard(xy, r_stat)
+        for xy in driving:
+            cov.mark_heard(xy, r_mov)
+        ix, iy = cov.cell(x, y)
+        return bool(cov.heard[iy, ix])
+
+    assert not heard_at(5.6, 0.1, [], [(0.0, 0.0)])
+    assert heard_at(5.6, 0.1, [(0.0, 0.0)], [])
+    assert heard_at(2.6, 0.1, [], [(0.0, 0.0)])
 
 
 def test_goal_timeout_increments_fail_streak_and_cooldown_resets(ws_root, survey_cfg):
@@ -169,44 +186,50 @@ def test_goal_timeout_increments_fail_streak_and_cooldown_resets(ws_root, survey
     # Verify TIMEOUT branch increments nav_fail_streak before returning 'TIMEOUT'
     idx = node_src.index("return 'TIMEOUT'")
     snippet = node_src[max(0, idx - 180):idx]
-    assert 'self.nav_fail_streak += 1' in snippet, 'TIMEOUT branch must increment nav_fail_streak!'
+    assert 'self._count_nav_failure(' in snippet, 'TIMEOUT branch must count toward nav_fail_streak!'
+    # ... which increments it unless the robot drove >= 1 m toward the goal (then it is not stuck, the goal was bad)
+    fn = node_src[node_src.index('def _count_nav_failure'):]
+    fn = fn[:fn.index('\n    def ')]
+    assert 'self.nav_fail_streak += 1' in fn and '>= 1.0' in fn and 'self.nav_fail_streak = 0' in fn
     # Verify syntax is clean
     ast.parse(node_src)
 
 
-def test_hillside_red_zone_path_and_station_snap_guards(survey_cfg):
-    """Regression (2026-11-25 hill red-zone run):
-    1) path_crosses_lethal rejects Nav2 paths cutting across cost >= lethal_cost (65..90) red slopes,
-       while allowing a robot already standing on a sloped cell (< 0.45 m from start) to exit to flat ground.
-    2) station_candidates never snaps a mapped blocked hillside station uphill into unknown (-1) cliff space.
-    3) is_station_impassable retires stations only once their full snap_search_m disc is mapped blocked."""
+def test_hillside_red_zone_path_and_coverage_goal_guards(survey_cfg):
+    """Regression (2026-11-25 hill red-zone run), with binary traversability:
+    1) the survey's plan check rejects Nav2 paths across an unconfirmed steep slope (global grid 90 >= path_max_cost),
+       allows a robot already standing on a sloped cell (< 0.45 m from start) to exit to flat ground, and does not
+       reject a path through inflation Nav2 itself allows (> inscribed radius, cost < path_max_cost).
+    2) coverage goals never land on the red slope or snap uphill into unknown (-1) cliff space."""
     cfg = _cfg(survey_cfg)
     lethal = int(cfg['lethal_cost'])
+    max_cost = int(cfg['path_max_cost'])
+    assert lethal < max_cost < 90
     g = _world(size=20.0, origin=(-10.0, -10.0), res=0.1, fill=0)
     yy, xx = np.mgrid[0:g.height, 0:g.width]
     X = g.origin_x + (xx + 0.5) * g.resolution
     Y = g.origin_y + (yy + 0.5) * g.resolution
 
-    # Band y in [0.5, 3.0] is mapped steep red slope (cost=80 >= 65); y > 3.0 is unseen (-1) cliff
-    g.data[(Y >= 0.5) & (Y <= 3.0)] = 80
+    # Band y in [0.5, 3.0] is a steep slope seen in single scans (global grid 90); y > 3.0 is unseen (-1) cliff
+    g.data[(Y >= 0.5) & (Y <= 3.0)] = 90
     g.data[Y > 3.0] = -1
+    g.data[(Y >= -3.0) & (Y <= -2.8)] = 75        # inflation band of a narrow gap Nav2 may pass
 
-    # 1) Shortcut across cost=80 red band is rejected; flat trail path is accepted; escape from y=0.6->y=-1.0 is allowed
-    assert sp.path_crosses_lethal([(0.0, 0.0), (0.0, 2.5)], g, lethal) is True
-    assert sp.path_crosses_lethal([(0.0, -1.0), (5.0, -1.0)], g, lethal) is False
-    assert sp.path_crosses_lethal([(0.0, 0.6), (0.0, 0.3), (0.0, -1.0)], g, lethal) is False
+    # 1) Shortcut across the slope is rejected; flat trail and inflation band accepted; escape allowed
+    assert sp.path_crosses_lethal([(0.0, 0.0), (0.0, 2.5)], g, max_cost) is True
+    assert sp.path_crosses_lethal([(0.0, -1.0), (5.0, -1.0)], g, max_cost) is False
+    assert sp.path_crosses_lethal([(0.0, -1.0), (0.0, -4.0)], g, max_cost) is False
+    assert sp.path_crosses_lethal([(0.0, 0.6), (0.0, 0.3), (0.0, -1.0)], g, max_cost) is False
 
-    # 2) Station at (0.0, 2.0) on mapped red slope (1.5 m from flat y<0.5, 1.0 m from unknown y>3.0):
-    #    with snap_search_m=1.4 m it cannot reach flat y<0.5 and MUST NOT snap uphill into unknown y>3.0!
-    tight_cfg = dict(cfg, snap_search_m=1.4)
-    cands = sp.station_candidates((0.0, -1.0), [(0.0, 2.0)], [], 7.0, [], g, tight_cfg)
-    assert cands == [], f'mapped hillside station snapped into unknown cliff: {cands}'
-    # Still has unknown cells inside 1.4 m (y in [3.0, 3.4]) -> not permanently retired yet
-    assert sp.is_station_impassable((0.0, 2.0), g, tight_cfg) is False
-
-    # Once y > 3.0 is also mapped as steep cliff (cost=85), station is permanently retired as impassable
-    g.data[Y > 3.0] = 85
-    assert sp.is_station_impassable((0.0, 2.0), g, tight_cfg) is True
+    # 2) The slope is not drivable ground: no coverage goal on it or past it in the unknown
+    cov = sp.CoverageMap([-9.0, 9.0, -9.0, 9.0], float(cfg['coverage_res_m']))
+    cov.update(g, lethal)
+    cov.mark_heard((0.0, -6.0), 4.0)
+    goals = sp.coverage_goals((0.0, -1.0), 0.0, cov, g, 0.0, cfg, per_cluster=4)
+    assert goals
+    for _, (x, y), _ in goals:
+        assert y < 0.5 - float(cfg['clearance_m']) + 1e-6, (x, y)
+        assert g.is_free(x, y, cfg['clearance_m'], lethal, allow_unknown=False)
 
 
 def test_nov26_ridge_cliff_shortcut_vantage_and_tactile_hazard_regressions(ws_root, survey_cfg):
@@ -214,7 +237,8 @@ def test_nov26_ridge_cliff_shortcut_vantage_and_tactile_hazard_regressions(ws_ro
     1) `path_unknown_run_m` blocks cross-cliff shortcuts across > `max_unknown_path_m` of `-1` void.
     2) `frontier_candidates` skips steep shoulder cells (`cost >= frontier_max_cost`).
     3) `visit_and_photograph` never calls `vantage_candidates(..., allow_unknown=True)`; uses
-       `classify_frog_height` + `vantage_fallback_radii_m` on safe known ground instead.
+       `classify_frog_height`, viewpoints within `photo_max_range_m` on safe known ground, and approach moves
+       over seen-free ground (or defers the photo) instead.
     4) `apply_hazards` keeps tactile IMU-confirmed rollover spots lethal (100) after costmap clears."""
     cfg = _cfg(survey_cfg)
     max_unk = float(cfg['max_unknown_path_m'])
@@ -348,3 +372,304 @@ def test_dec01_homing_in_window_unknown_and_revisit_listen_preemption(ws_root, s
     assert 'self._since_listen_m = 0.0' in rev_slice
     home_slice = node_src[node_src.index('def return_home_staged'):node_src.index('def _run')]
     assert 'self.listened' in home_slice and 'max_checks=' in home_slice
+
+
+def test_survey_yaml_keys_are_node_parameters_and_photos_stay_close(ws_root):
+    """Every key in survey_base.yaml and the profiles is a parameter the node declares (a stale key, like the old
+    station grid's, is otherwise silently ignored), and no viewpoint setting lets a photo be taken from farther
+    than photo_max_range_m (photos were taken 8-18 m from frogs behind obstacles)."""
+    import yaml
+    pkg = os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior')
+    keys = set()
+    for f, name in (('coqui_survey_node.py', 'PARAMS'), ('slope_recovery.py', 'SLOPE_DEFAULTS')):
+        tree = ast.parse(open(os.path.join(pkg, 'ugv_coqui_behavior', f), encoding='utf-8').read())
+        for n in tree.body:
+            if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == name:
+                keys |= {k.value for k in n.value.keys if k is not None}
+    assert 'photo_max_range_m' in keys and 'station_spacing_m' not in keys
+    base = yaml.safe_load(open(os.path.join(pkg, 'config', 'survey_base.yaml'), encoding='utf-8'))
+    rp = base['coqui_survey']['ros__parameters']
+    sources = {'survey_base.yaml': rp}
+    prof_dir = os.path.join(pkg, 'config', 'profiles')
+    for f in sorted(os.listdir(prof_dir)):
+        prof = yaml.safe_load(open(os.path.join(prof_dir, f), encoding='utf-8')) or {}
+        sources[f] = ((prof.get('survey') or {}).get('coqui_survey') or {}).get('ros__parameters') or {}
+    for src, params in sources.items():
+        unknown = sorted(set(params) - keys - {'use_sim_time'})
+        assert not unknown, f'{src}: not node parameters: {unknown}'
+        merged = dict(rp, **params)
+        far = max(merged['standoff_ground_m'], merged['standoff_elevated_m']) + max(merged['vantage_extra_radii_m'])
+        assert far <= merged['photo_max_range_m'] + 1e-6, src
+        assert merged['photo_max_range_m'] <= 4.5, src
+
+
+def test_geofence_and_survey_areas_stay_on_the_terrain(ws_root):
+    """Regression (2026-12-02 forest run): the forest survey_area reached x = 50.0 while the terrain mesh ends at
+    x = 49.31; beyond it there is no ground, which the lidar cannot tell from unseen ground, and the robot drove off
+    the edge. Every profile's area must lie on its world's terrain mesh with a margin, and the survey refuses plans /
+    stops drives that leave the area by more than geofence_margin_m."""
+    import re
+    import yaml
+    # 1) geofence helpers
+    area = [18.0, 48.5, -15.0, 15.0]
+    assert sp.outside_area_m((30.0, 0.0), area) == 0.0
+    assert math.isclose(sp.outside_area_m((49.0, 0.0), area), 0.5)
+    assert math.isclose(sp.outside_area_m((51.5, 19.0), area), 5.0)
+    assert not sp.path_leaves_area([(47.0, 0.0), (48.7, 2.0), (47.0, 4.0)], area, 0.3)
+    assert sp.path_leaves_area([(47.0, 0.0), (49.0, 2.0), (47.0, 4.0)], area, 0.3)
+    # a robot that starts outside may drive back in, but not farther out
+    assert not sp.path_leaves_area([(49.5, 0.0), (48.0, 0.0)], area, 0.3, start_out=1.0)
+    assert sp.path_leaves_area([(49.5, 0.0), (50.0, 0.0)], area, 0.3, start_out=1.0)
+    node_src = open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior',
+                                 'coqui_survey_node.py'), encoding='utf-8').read()
+    assert node_src.count('path_leaves_area(') == 1 and 'outside_area_m(p, area) > fence_limit' in node_src
+
+    # 2) every profile's area lies >= 0.8 m inside its world's terrain mesh
+    pkg = os.path.join(ws_root, 'src', 'ugv_main')
+    prof_dir = os.path.join(pkg, 'ugv_coqui_behavior', 'config', 'profiles')
+    checked = 0
+    for f in sorted(os.listdir(prof_dir)):
+        name = f.split('.')[0]
+        world = os.path.join(pkg, 'ugv_gazebo', 'worlds', f'{name}_coqui_survey.world')
+        if not os.path.exists(world):
+            continue
+        w = open(world, encoding='utf-8').read()
+        m = re.search(r"<collision name='[^']*'>.*?<uri>model://([^<]+\.dae)</uri>\s*<scale>([^<]+)</scale>", w, re.S)
+        if not m or 'terr' not in m.group(1):
+            continue
+        dae = open(os.path.join(pkg, 'ugv_gazebo', 'models', m.group(1)), encoding='utf-8').read()
+        txt = re.search(r'<float_array[^>]*id="[^"]*positions-array"[^>]*>([^<]+)</float_array>', dae).group(1)
+        v = np.array(txt.split(), float).reshape(-1, 3) * np.array([float(s) for s in m.group(2).split()])
+        prof = yaml.safe_load(open(os.path.join(prof_dir, f), encoding='utf-8'))
+        xmin, xmax, ymin, ymax = prof['survey']['coqui_survey']['ros__parameters']['survey_area']
+        assert xmin >= v[:, 0].min() + 0.8 and xmax <= v[:, 0].max() - 0.8, (name, v[:, 0].min(), v[:, 0].max())
+        assert ymin >= v[:, 1].min() + 0.8 and ymax <= v[:, 1].max() - 0.8, (name, v[:, 1].min(), v[:, 1].max())
+        checked += 1
+    assert checked >= 1
+
+
+def test_geofence_cannot_ratchet_outward_and_drives_back_in(ws_root):
+    """Regression (2026-12-02 forest run 4): homing along the east edge, the robot crossed the fence; every new Nav2
+    goal then started outside, the runtime limit grew with the start (+0.1 m per goal) and the controller rolled on
+    outward before turning: 48.85 -> 49.06 -> 49.25 -> 49.30 and it fell off the terrain edge (49.31).
+    The limit must not grow with the start, and a robot beyond the fence drives back in without Nav2."""
+    area = [18.0, 48.5, -15.0, 15.0]
+    assert math.isclose(sp.inside_depth_m((48.0, 2.1), area), 0.5)
+    assert math.isclose(sp.inside_depth_m((49.0, 0.0), area), -0.5)
+    # facing outward (east) on the edge: reverse straight back in, no half turn on the lip
+    vx, wz, done = sp.fence_return_cmd((49.0, 5.8, 0.0, 0.0), area)
+    assert not done and vx < 0 and abs(wz) < 1e-6
+    # facing inward (west): drive forward
+    vx, wz, done = sp.fence_return_cmd((49.0, 5.8, 0.0, math.pi), area)
+    assert not done and vx > 0 and abs(wz) < 1e-6
+    # side-on (heading south along the edge): mostly turning, little translation, and never outward
+    vx, wz, done = sp.fence_return_cmd((49.0, 5.8, 0.0, -math.pi / 2), area)
+    assert not done and abs(vx) < 0.02 and abs(wz) > 0.3
+    # simulate: from every heading the commands bring the robot inside without going farther out than it started
+    for yaw0 in np.linspace(-math.pi, math.pi, 13):
+        x, y, yaw, worst = 49.1, 5.7, float(yaw0), sp.outside_area_m((49.1, 5.7), area)
+        start_out = worst
+        for _ in range(400):
+            vx, wz, done = sp.fence_return_cmd((x, y, 0.0, yaw), area)
+            if done:
+                break
+            dt = 0.066
+            yaw += wz * dt
+            x += vx * math.cos(yaw) * dt
+            y += vx * math.sin(yaw) * dt
+            worst = max(worst, sp.outside_area_m((x, y), area))
+        assert done, yaw0
+        assert worst <= start_out + 0.03, (yaw0, worst)
+        assert sp.inside_depth_m((x, y), area) >= 0.3
+    # inside already: nothing to do
+    assert sp.fence_return_cmd((40.0, 0.0, 0.0, 1.0), area)[2]
+
+    node_src = open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior',
+                                 'coqui_survey_node.py'), encoding='utf-8').read()
+    nav = node_src[node_src.index('    def _navigate('):]
+    nav = nav[:nav.index('\n    def ')]
+    # the old ratchet: max(fence, start_out + 0.05) + 0.05
+    assert 'outside_area_m(p_start, area)) + 0.05) + 0.05' not in nav
+    # a goal never starts beyond the fence, and a fence trip drives back in before the caller picks again
+    assert nav.index('return_inside_fence(') < nav.index('send_goal_async')
+    assert nav.count('return_inside_fence(') == 2
+
+
+def test_return_home_forgets_stale_far_marks_before_giving_up(ws_root):
+    """Regression (2026-12-02 forest run): far obstacle marks (vegetation seen at 4-5 m) walled off the way back and the
+    robot stopped 11.6 m from home after clearing only the local costmap. Staged homing must clear the global costmap
+    once (and log why plans were refused, with a costmap dump) before it gives up."""
+    src = open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior',
+                            'coqui_survey_node.py'), encoding='utf-8').read()
+    fn = src[src.index('def return_home_staged'):]
+    fn = fn[:fn.index('\n    def ')]
+    assert 'clear_costmaps(include_global=True)' in fn
+    assert fn.index('clear_costmaps(include_global=True)') < fn.index("'home_failed'")
+    assert "dump_costmap('home_stuck')" in fn and 'why=self.plan_rejects' in fn
+
+
+def test_planned_paths_leave_the_controller_the_whole_fence_margin(ws_root):
+    """Regression (2026-12-02 forest run 5): plans could run 0.3 m outside the area and drives were stopped at 0.35 m,
+    so the controller's corner cutting took the robot over the fence (48.87) toward a frontier near the void edge.
+    Plans must stay inside the area (plan_fence_margin_m 0) while drives stop only past geofence_margin_m."""
+    import yaml
+    base = yaml.safe_load(open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config',
+                                            'survey_base.yaml'), encoding='utf-8'))['coqui_survey']['ros__parameters']
+    assert base['plan_fence_margin_m'] + 0.25 <= base['geofence_margin_m']
+    src = open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior',
+                            'coqui_survey_node.py'), encoding='utf-8').read()
+    fn = src[src.index('    def plan_length('):]
+    fn = fn[:fn.index('\n    def ')]
+    assert "self.cfg['plan_fence_margin_m']" in fn and 'geofence_margin_m' not in fn.split('path_leaves_area')[1][:120]
+    # failed goals go through the backoff book, and a cooldown reset keeps dropped places out
+    assert 'failed_ts' not in src and 'self.failures.reset()' in src and 'self.failures.retryable(now)' in src
+
+
+def test_hill_profile_costmap_and_frontier_ring_splitting_configured(ws_root):
+    """Hill switchback survey_area spans [-39, 48] x [-16.5, 16.5] (33 m in y between lower road y=-13 and
+    upper ridge y=+13). Rolling global_costmap height must keep both roads inside the window (>= 60 m), and
+    open-terrain frontier contour splitting must be configured in survey_base.yaml and PARAMS."""
+    import yaml
+    base = yaml.safe_load(open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config',
+                                            'survey_base.yaml'), encoding='utf-8'))['coqui_survey']['ros__parameters']
+    hill = yaml.safe_load(open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config', 'profiles',
+                                            'hill.yaml'), encoding='utf-8'))
+    gc = hill['nav2']['global_costmap']['global_costmap']['ros__parameters']
+    assert gc['width'] >= 100 and gc['height'] >= 60
+    assert 1.5 <= float(base['frontier_split_m']) <= 5.0
+    trav = yaml.safe_load(open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_traversability', 'config',
+                                            'traversability.yaml'), encoding='utf-8'))
+    assert trav['terrain_traversability']['ros__parameters']['global_map_length'] >= 160.0
+
+
+def test_standing_footprint_corners_cleared_and_unstick_escapes_before_nav2(ws_root):
+    """Regression for 2026-12-07 forest run (`survey_20261207_024102_79b2`):
+    The `[+-0.15, +-0.12]` footprint corners sit at `hypot(0.15, 0.12) = 0.192 m` and rasterize up to
+    `0.192 + 0.035 = 0.227 m` on the 5 cm local costmap. Both `footprint_clear_radius` and `obstacle_min_range`
+    must be >= 0.23 m so standing next to a tree never locks DWB reverse and Nav2 BackUp at `t = 0`, and
+    `unstick()` must attempt `unstick_escape` before calling `self.navigate`."""
+    import math
+    import yaml
+
+    corner_plus_cell = math.hypot(0.15, 0.12) + 0.5 * math.hypot(0.05, 0.05)   # ~0.2274 m
+    trav = yaml.safe_load(open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_traversability', 'config',
+                                            'traversability.yaml'), encoding='utf-8'))['terrain_traversability']['ros__parameters']
+    assert float(trav['footprint_clear_radius']) > corner_plus_cell
+
+    nav2 = yaml.safe_load(open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config',
+                                            'nav2_survey_base.yaml'), encoding='utf-8'))
+    for layer_key in ('local_costmap', 'global_costmap'):
+        obs_min = nav2[layer_key][layer_key]['ros__parameters']['obstacle_layer']['obstacles_cloud']['obstacle_min_range']
+        assert float(obs_min) > corner_plus_cell
+        # 2026-12-10 forest run: Nav2's default footprint_padding (0.01 m) moves the corner Nav2 checks to 0.241 m, outside
+        # the cleared 0.24 m. One grass cell at 0.23 m froze drive, BackUp and Spin for 25 s.
+        pad = float(nav2[layer_key][layer_key]['ros__parameters'].get('footprint_padding', 0.01))
+        checked = math.hypot(0.15 + pad, 0.12 + pad) + 0.5 * math.hypot(0.05, 0.05)
+        assert checked < float(trav['footprint_clear_radius']), f'{layer_key}: footprint_padding={pad}'
+
+    src = open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior',
+                            'coqui_survey_node.py'), encoding='utf-8').read()
+    fn = src[src.index('    def unstick(self):'):]
+    fn = fn[:fn.index('\n    def ')]
+    assert 'self.unstick_escape(' in fn and fn.index('self.unstick_escape(') < fn.index('self.navigate(')
+
+
+def test_survey_parameters_are_declared_once():
+    """Regression (2026-12-10 merge): PARAMS held path_max_cost twice (87, then 85). Python keeps the last one without
+    a word, and 85 refuses every plan through 1-cell inflation at 0.15 m (86): 42 of 42 return-home plans that day."""
+    import ugv_coqui_behavior
+    pkg = os.path.dirname(ugv_coqui_behavior.__file__)
+    for f, name in (('coqui_survey_node.py', 'PARAMS'), ('slope_recovery.py', 'SLOPE_DEFAULTS')):
+        tree = ast.parse(open(os.path.join(pkg, f), encoding='utf-8').read())
+        keys = [k.value for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == name
+                for k in n.value.keys if k is not None]
+        twice = sorted({k for k in keys if keys.count(k) > 1})
+        assert keys and not twice, f'{f}: {name} declares {twice} more than once'
+
+
+def test_dec10_hill_foothill_border_inflation_path_cost_and_global_clear_hooks(ws_root, survey_cfg):
+    """Regression for 2026-12-10 hill run (`survey_20261210_191439_4410`):
+    1) Every parameter in `survey_base.yaml` and `profiles/*.yaml` (`survey:`) is declared in
+       `coqui_survey_node.PARAMS` or `slope_recovery.SLOPE_DEFAULTS`.
+    2) `path_max_cost` (`87`) allows legal 1-cell (`0.15 m`) obstacle inflation (`86`) and drivable
+       `< 23 deg` switchback climbs (`<= 82`) while rejecting single-scan unconfirmed `>= 23 deg`
+       cliffs (`90` -> `88` in Nav2 `/global_costmap/costmap`) and confirmed lethals (`100`).
+    3) Graded foothill costs keep `frontier_candidates` off `>= 18.5 deg` borders (`cost >= 55`) and
+       make `path_terrain_cost` prefer flat road routes over foothill-border shortcuts.
+    4) `clear_costmaps` calls `/terrain_traversability/clear_{local,global}` and `return_home_staged`
+       escalates to `clear_costmaps(include_global=True)` before giving up."""
+    import glob
+    import yaml
+    from ugv_coqui_behavior import slope_recovery as sr
+
+    node_path = os.path.join(
+        ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior', 'coqui_survey_node.py')
+    node_src = open(node_path, encoding='utf-8').read()
+    tree = ast.parse(node_src)
+    declared_keys = set(sr.SLOPE_DEFAULTS.keys())
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'PARAMS' for t in stmt.targets):
+            for k_node in stmt.value.keys:
+                if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                    declared_keys.add(k_node.value)
+
+    base_params = _cfg(survey_cfg)
+    for k in base_params:
+        if k != 'use_sim_time':
+            assert k in declared_keys, f'survey_base.yaml key {k!r} missing from coqui_survey_node.PARAMS'
+    prof_glob = os.path.join(ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'config', 'profiles', '*.yaml')
+    for prof_path in sorted(glob.glob(prof_glob)):
+        prof_doc = yaml.safe_load(open(prof_path, encoding='utf-8')) or {}
+        p_params = ((prof_doc.get('survey') or {}).get('coqui_survey') or {}).get('ros__parameters') or {}
+        for k in p_params:
+            if k != 'use_sim_time':
+                assert k in declared_keys, f'{os.path.basename(prof_path)} key {k!r} missing from PARAMS'
+
+    lethal = int(base_params['lethal_cost'])
+    path_max = int(base_params['path_max_cost'])
+    assert lethal == 65 and 86 < path_max <= 88, (
+        f'path_max_cost={path_max} must exceed 0.15 m 1-cell inflation (86) and block >=23 deg slopes (88..100)')
+
+    # 0.15 m resolution hill costmap: narrow opening with 1-cell inflation (cost=86) vs unconfirmed cliff (cost=88)
+    g_hill = sp.Grid(-15.0, -15.0, 0.15, np.zeros((100, 100), dtype=np.int16))
+    yy, xx = np.mgrid[0:g_hill.height, 0:g_hill.width]
+    Xh = g_hill.origin_x + (xx + 0.5) * g_hill.resolution
+    Yh = g_hill.origin_y + (yy + 0.5) * g_hill.resolution
+    # Two bushes flanking x = -6.9, leaving a passable opening whose 1-cell 0.15 m inflation ring is cost = 86
+    g_hill.data[(np.abs(Xh + 6.9) <= 0.30) & (np.abs(Yh + 11.0) <= 0.45)] = 86
+    # Steep >= 23 deg ungraduated cliff band north at y > -7.3 (global_grid 90 -> Nav2 OccupancyGrid 88)
+    g_hill.data[Yh >= -7.3] = 88
+
+    corridor_path = [(-6.9, -9.0), (-6.9, -13.0)]
+    cliff_path = [(-6.9, -9.0), (-6.9, -6.5)]
+    assert sp.path_crosses_lethal(corridor_path, g_hill, path_max) is False
+    assert sp.path_crosses_lethal(cliff_path, g_hill, path_max) is True
+
+    # Graded foothill: y in [-14, -11] flat road (0); y in (-11, -9] mild foothill (30);
+    # y in (-9, -7.3] 19 deg border (58 >= frontier_max_cost 55); x < -11 is unknown (-1)
+    g_fh = sp.Grid(-20.0, -16.0, 0.15, np.zeros((100, 120), dtype=np.int16))
+    yy2, xx2 = np.mgrid[0:g_fh.height, 0:g_fh.width]
+    Xf = g_fh.origin_x + (xx2 + 0.5) * g_fh.resolution
+    Yf = g_fh.origin_y + (yy2 + 0.5) * g_fh.resolution
+    g_fh.data[(Yf > -11.0) & (Yf <= -9.0)] = 30
+    g_fh.data[(Yf > -9.0) & (Yf <= -7.3)] = 58
+    g_fh.data[Yf > -7.3] = 100
+    g_fh.data[Xf < -11.0] = -1
+
+    frs = sp.frontier_candidates((-6.0, -12.5), math.pi, [-19.0, 0.0, -15.5, -5.0], g_fh, [], base_params)
+    assert frs, 'expected west road/mild-foothill frontiers'
+    assert all(xy[1] <= -9.0 for _, xy, _ in frs), f'frontier landed on >=19 deg foothill border: {frs}'
+    assert frs[0][1][1] < -10.5, f'best frontier should prefer flat road over foothill, got {frs[0]}'
+
+    road_route = [(-6.0, -12.5), (-10.5, -12.5)]               # 4.5 m on flat road (cost 0)
+    border_route = [(-6.0, -8.2), (-9.8, -8.2)]                # 3.8 m hugging 19 deg border (cost 58)
+    assert sp.path_terrain_cost(road_route, g_fh, base_params['path_slope_weight']) < \
+        sp.path_terrain_cost(border_route, g_fh, base_params['path_slope_weight'])
+
+    # Service hooks in clear_costmaps and return_home_staged
+    clr_slice = node_src[node_src.index('def clear_costmaps'):node_src.index('def reset_triangulation')]
+    assert 'clear_trav_global' in clr_slice and 'clear_trav_local' in clr_slice
+    home_slice = node_src[node_src.index('def return_home_staged'):node_src.index('def _run')]
+    assert 'include_global=True' in home_slice
+    plan_slice = node_src[node_src.index('def plan_length'):node_src.index('def best_reachable')]
+    assert 'path_max_cost' in plan_slice

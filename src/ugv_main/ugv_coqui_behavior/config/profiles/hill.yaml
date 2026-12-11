@@ -19,7 +19,10 @@ nav2:
   global_costmap:
     global_costmap:
       ros__parameters:
-        # Wider rolling window at 15 cm covers the 87 m hill span smoothly with fewer cells than 50x50@10cm
-        width: 100
-        height: 46
+        # Wider rolling window at 15 cm keeps both lower and upper switchback roads inside the costmap
+        width: 110
+        height: 66
         resolution: 0.15
+        inflation_layer:
+          cost_scaling_factor: 8.0
+          inflation_radius: 0.32

@@ -4,16 +4,23 @@ Terrain traversability estimation for the Waveshare UGV (`ugv_pro_audio`, `ugv_r
 
 The node fuses 3D lidar (and optionally depth-camera) point clouds into a robot-centric 2.5D
 **elevation map** and scores every 5 cm cell against what this robot can physically drive over.
+Only elevation changes count, not the type or texture of the ground (no roughness term): what the robot cannot
+drive is lethal (100). Drivable ground costs 0 up to `slope_safe_deg` (8°), then ramps with the slope up to
+`slope_max_cost` (82) just below the lethal angle, so plans and goals keep off the foothill border.
 
-| Feature | Window | Safe → cost 0 | Lethal (100) | Why |
-|---|---|---|---|---|
-| **Step height** – spread of slope-corrected heights | ±0.10 m | < 2 cm | ≥ 4.5 cm | wheel radius is 4 cm |
-| **Slope** – least-squares plane | ±0.15 m | < 12° | ≥ 25° | traction μ≈0.75, small top-heavy robot |
-| **Roughness** – plane residual std | ±0.15 m | < 1 cm | ≥ 3 cm | 6 cm chassis clearance |
+| Feature | Window | Lethal (100) at | Why |
+|---|---|---|---|
+| **Step height** – spread of slope-corrected heights | ±0.10 m | ≥ 4.5 cm | wheel radius is 4 cm |
+| **Slope** – least-squares plane | ±0.15 m | ≥ 23° (yaml; code default 25°) | traction μ≈0.75, small top-heavy robot |
+| **Drop-off** – height drop across an occluded gap / convex rim | radial | ≥ 12 cm deep | negative obstacles |
 
-Between safe and lethal the cost rises linearly (0–99, max over the three features). The step uses a
-*median* gradient as its slope reference, so a 5 cm curb is still detected at full height on a 10° hill,
-and a smooth 20° slope does not count as a step.
+The step uses a *median* gradient as its slope reference, so a 5 cm curb is still detected at full height on
+a 10° hill, and a smooth 20° slope does not count as a step. A window whose measured cells lie along a
+line (one lidar ring seen at 2–4 m: `min_step_cells`, `min_support_spread_m`) is left unknown instead of
+being scored, because ring noise along the arc would otherwise speckle open ground with lethal steps.
+Beyond the 2 m depth camera, neighbouring lidar rings that lie on one plane are joined (`far_*`,
+`ring_bridge_max_gap_m`), so open ground clears old marks and foothills are graded from afar.
+Steep-but-drivable slopes are still watched by the survey's IMU guards (`slope_stall_deg`, rollover roll).
 
 ## Run
 
@@ -29,6 +36,7 @@ ros2 launch ugv_traversability traversability.launch.py rviz:=true # + RViz view
 | `/terrain_traversability/elevation_cloud` | `PointCloud2` (odom) | x, y, elevation, intensity = cost (RViz) |
 | `/terrain_traversability/obstacles` | `PointCloud2` (base_footprint) | lethal cells → Nav2 obstacle_layer *marking* |
 | `/terrain_traversability/ground` | `PointCloud2` (base_footprint) | traversable cells → Nav2 obstacle_layer *clearing* |
+| `/terrain_traversability/drive_speed_limit` | `std_msgs/Float32` | highest speed for the uneven ground ahead → `speed_governor` |
 
 Inputs: `/scan_cloud` (16-ch lidar), `/camera/points` (depth camera, stride 4), `/imu`, TF `odom→base_footprint`.
 
@@ -61,6 +69,20 @@ ground where there were logs and bushes. Both costmaps in `slam_nav_traversabili
 survey's Nav2 config) now set `max_obstacle_height: 1000.0` at the layer level. `slam_nav_terrain.yaml`
 and the other original configs have the same latent problem whenever the terrain is more than 2 m above
 the map origin.
+
+### Speed on uneven ground (`rocking.py`, `speed_governor`)
+The edge between trail and forest floor (~10 cm over half a metre) is drivable, so it costs ~0 and the planner may cross it
+anywhere. At full speed it tipped the nose up to 20° and back. The map therefore also limits the **speed**: the faster the tilt
+of the ground changes along the way, the slower the rover drives there.
+
+`controller_server → cmd_vel_path → speed_governor → cmd_vel_nav → velocity_smoother → collision_monitor`
+
+* The way checked is the arc the controller commands now (and the same arc with half the turn and with none), not the plan:
+  the rover is often 0.2–0.5 m beside the plan and cut over the edge while the plan ran clear of it.
+* Tilt is compared in fixed axes, so a turn on an even slope does not count as uneven ground.
+* `speed_governor` scales the whole command. Nav2's `/speed_limit` is not used: it also cuts the turning speed, and the rover
+  wiggled on the spot next to the edge.
+* Tune with `rocking_max_rate_dps` (lower = gentler, 0 = off) and `rocking_min_speed`.
 
 ### Pose handling (added for the Coqui survey)
 * `exact_pose: true`: each cloud is placed with the robot pose **at the cloud's timestamp**. If that pose

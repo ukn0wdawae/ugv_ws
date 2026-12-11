@@ -213,11 +213,21 @@ def test_wheel_relay_twist_is_honest(monkeypatch):
             m = types.ModuleType(mod)
             m.Node, m.Odometry, m.ExternalShutdownException, m.qos_profile_sensor_data = object, object, Exception, None
             monkeypatch.setitem(sys.modules, mod, m)
-    from ugv_coqui_behavior.wheel_odom_relay import BIG, body_twist_covariance
+    from ugv_coqui_behavior.wheel_odom_relay import BIG, body_twist_covariance, signed_speed
     slow, fast, turn = body_twist_covariance(0.0, 0.0), body_twist_covariance(0.5, 0.0), body_twist_covariance(0.5, 1.0)
     assert slow[0] < fast[0] < turn[0]            # slips more the faster and the harder it turns
     assert slow[2] < 1e-3                         # the wheels stay on the ground
     assert slow[3] == slow[4] == slow[5] == BIG   # no rates from the wheels
+
+    # Regression (2026-12-10): Gazebo reports the speed without a sign, so backing up 0.59 m read as 0.59 m forward and
+    # each reversal from a grass tuft moved the believed position (and the terrain map) about 1.2 m the wrong way.
+    for yaw in (0.0, 1.1, -3.13):
+        c, s = math.cos(yaw), math.sin(yaw)
+        assert signed_speed(0.15, (2.0, 1.0), (2.0 + 0.003 * c, 1.0 + 0.003 * s), yaw) == 0.15
+        assert signed_speed(0.15, (2.0, 1.0), (2.0 - 0.003 * c, 1.0 - 0.003 * s), yaw) == -0.15
+    assert signed_speed(-0.15, (0.0, 0.0), (-0.003, 0.0), 0.0) == -0.15     # a driver that already signs it
+    assert signed_speed(0.15, None, (0.0, 0.0), 0.0) == 0.15                # first message
+    assert signed_speed(0.15, (0.0, 0.0), (0.0, 0.0), 0.0) == 0.15          # odometry without a pose
 
 
 def test_default_localization_is_gps_free_lidar(ws_root):

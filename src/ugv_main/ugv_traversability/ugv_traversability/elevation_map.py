@@ -68,6 +68,60 @@ class RollingElevationMap:
         self.hits = self._shift(self.hits, d, 0)
         self.origin = self.origin + d * self.res
 
+    def apply_frame_delta(self, T_new_from_old, rot_thresh_rad=0.015):
+        """Compensate stored odom-frame cells when `global_frame <- fixed_frame` (`map <- odom`) shifts.
+
+        `T_new_from_old = inv(T_gm_curr) @ T_gm_ref` maps pre-slip odom coordinates into current odom
+        coordinates so stationary world obstacles/hillsides stay pinned to their true world positions
+        (eliminating 1-2 m wheel-slip ghost walls across open corridors and pre/post-slip ground step tears).
+        Pure/near-pure translation updates `self.origin` continuously in O(1) with zero resampling blur;
+        accumulated yaw >= `rot_thresh_rad` (~0.86 deg) applies a nearest-cell rigid 2D warp so crisp
+        step edges are preserved without ramp-blurring.
+        Returns `(mode, dx, dy)` where `mode` is `'none'`, `'translated'`, or `'warped'`.
+        """
+        if self.origin is None or T_new_from_old is None:
+            return 'none', 0.0, 0.0
+        c00, c01, tx = float(T_new_from_old[0, 0]), float(T_new_from_old[0, 1]), float(T_new_from_old[0, 3])
+        c10, c11, ty = float(T_new_from_old[1, 0]), float(T_new_from_old[1, 1]), float(T_new_from_old[1, 3])
+        dyaw = float(np.arctan2(c10, c00))
+        cx, cy = self.center()
+        cx_new = c00 * float(cx) + c01 * float(cy) + tx
+        cy_new = c10 * float(cx) + c11 * float(cy) + ty
+        dx = cx_new - float(cx)
+        dy = cy_new - float(cy)
+        if abs(dyaw) < float(rot_thresh_rad):
+            if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+                return 'none', 0.0, 0.0
+            self.origin = self.origin + np.array([dx, dy], dtype=np.float64)
+            return 'translated', dx, dy
+
+        old_origin = self.origin.copy()
+        self.origin = self.origin + np.array([dx, dy], dtype=np.float64)
+        X_dst, Y_dst = self.cell_centers()
+        c = float(np.cos(dyaw))
+        s = float(np.sin(dyaw))
+        ux = X_dst - cx_new
+        uy = Y_dst - cy_new
+        X_old = float(cx) + c * ux + s * uy
+        Y_old = float(cy) - s * ux + c * uy
+        ix_src = np.floor((X_old - old_origin[0]) / self.res).astype(np.int64)
+        iy_src = np.floor((Y_old - old_origin[1]) / self.res).astype(np.int64)
+        inb = (ix_src >= 0) & (iy_src >= 0) & (ix_src < self.n) & (iy_src < self.n)
+
+        new_h = np.full_like(self.h, np.nan)
+        new_stamp = np.full_like(self.stamp, -np.inf)
+        new_hits = np.zeros_like(self.hits)
+        if inb.any():
+            sy = iy_src[inb]
+            sx = ix_src[inb]
+            new_h[inb] = self.h[sy, sx]
+            new_stamp[inb] = self.stamp[sy, sx]
+            new_hits[inb] = self.hits[sy, sx]
+        self.h = new_h
+        self.stamp = new_stamp
+        self.hits = new_hits
+        return 'warped', dx, dy
+
     def _shift(self, a, d, fill):
         dx, dy = int(d[0]), int(d[1])
         out = np.full_like(a, fill)
@@ -207,11 +261,45 @@ class RollingElevationMap:
         self.hits[old] = 0
 
 
+class MotionClock:
+    """Monotonic clock that advances only while the robot translates or rotates.
+
+    A 16-ring lidar standing still only refreshes cells along its discrete rings (>= 0.85 m) and the
+    depth camera only sees a forward wedge, so expiring `RollingElevationMap` against wall/sim time
+    erased 85-95% of known terrain and real obstacles around the robot during 15-45 s acoustic listening
+    stops. Because static terrain in `odom` only goes stale from odometry drift accumulated during motion,
+    aging cells against `MotionClock` preserves the full local map while stationary and expires transient
+    artifacts normally once the robot drives or turns."""
+
+    def __init__(self, min_dist=0.01, min_yaw=0.015, max_step=0.5):
+        self.min_dist = float(min_dist)
+        self.min_yaw = float(min_yaw)
+        self.max_step = float(max_step)
+        self.time = 0.0
+        self._anchor = None   # (x, y, yaw, stamp)
+
+    def update(self, x, y, yaw, stamp):
+        x, y, yaw, stamp = float(x), float(y), float(yaw), float(stamp)
+        if self._anchor is None or stamp < self._anchor[3] - 2.0:
+            self._anchor = (x, y, yaw, stamp)
+            return self.time
+        ax, ay, ayaw, at = self._anchor
+        if stamp <= at:
+            return self.time
+        dyaw = abs(float(np.arctan2(np.sin(yaw - ayaw), np.cos(yaw - ayaw))))
+        if np.hypot(x - ax, y - ay) >= self.min_dist or dyaw >= self.min_yaw:
+            self.time += min(stamp - at, self.max_step)
+            self._anchor = (x, y, yaw, stamp)
+        elif stamp - at > self.max_step:
+            self._anchor = (ax, ay, ayaw, stamp - self.max_step)
+        return self.time
+
+
 class RollingCostGrid:
     """Coarse persistent rolling cost grid (int8, -1 unknown, 0..max_cost or 100) for Nav2 global_costmap.
 
-    Accumulates continuous slope/roughness costs across a wide area (e.g. 110 m @ 0.20 m) so Nav2's
-    global planner prefers low-slope flat trails over steep hillsides. Single-scan observations are
+    Accumulates untraversable-slope / drop-off costs across a wide area (e.g. 110 m @ 0.20 m) so Nav2's
+    global planner remembers steep hillsides it has left behind. Single-scan observations are
     capped at `max_cost` (90, non-lethal) to reject transient flicker, while persistently confirmed
     lethal slopes/drop-offs (`lethal_mask` seen >= `lethal_confirm_hits` updates) graduate to 100 so
     NavfnPlanner routes around cliffs instead of planning straight across them; re-observing moderate
@@ -243,6 +331,15 @@ class RollingCostGrid:
         self.data.fill(-1)
         self.lethal_hits.fill(0)
         self.origin = None
+
+    def clear_lethals(self, keep_below=65):
+        """Clear confirmed/unconfirmed lethal & high-slope marks (`>= keep_below`) back to `-1` unknown
+        and zero `lethal_hits`, while preserving mapped low-slope drivable trail memory (`< keep_below`)."""
+        self.lethal_hits.fill(0)
+        if keep_below <= 0:
+            self.data.fill(-1)
+        else:
+            self.data[self.data >= int(keep_below)] = -1
 
     def move_to(self, x, y):
         snap = lambda v: np.floor(v / self.res) * self.res  # noqa: E731
@@ -329,18 +426,23 @@ def transform_xy_grid(T_gm, X, Y, rx, ry):
     return Xg, Yg, rx_g, ry_g
 
 
-def anchor_height_step(z_map, zr, max_step=0.02, gain=0.25, max_mismatch=3.0):
+def anchor_height_step(z_map, zr, max_step=0.02, gain=0.25, max_mismatch=3.0,
+                       fast_thresh=None, fast_gain=0.85, fast_max_step=0.35):
     """Compute bounded per-scan height-anchor correction `dz` toward surrounding ground `z_map`.
 
     Unlike a hard `< 0.20 m` gate (which permanently unhooks `z_fix` if a steep slip or map
     expiry creates a >= 20 cm offset), this smoothly reconverges up to `max_mismatch` while
-    clamping each scan update to `+-max_step` so adjacent scans never form an artificial step.
+    clamping normal ripple to `+-max_step`. When `fast_thresh` is set and `|z_map - zr| >= fast_thresh`
+    (e.g. rapid 3D EKF `odom.z` climb during uphill wheelspin), uses `(fast_gain, fast_max_step)` so
+    incoming scans are re-anchored before stamping fake >4.5 cm steps onto open ground.
     """
     if z_map is None or not np.isfinite(z_map) or not np.isfinite(zr):
         return 0.0
     err = float(z_map) - float(zr)
     if abs(err) >= float(max_mismatch):
         return 0.0
+    if fast_thresh is not None and abs(err) >= float(fast_thresh):
+        return float(np.clip(float(fast_gain) * err, -float(fast_max_step), float(fast_max_step)))
     return float(np.clip(float(gain) * err, -float(max_step), float(max_step)))
 
 

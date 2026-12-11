@@ -283,17 +283,22 @@ class SafetyMonitor:
         self.sensor_stamps = {}       # name -> last_seen_t
 
     def record_sensor(self, name, t):
-        self.sensor_stamps[name] = float(t)
+        t = float(t)
+        if t > 0.0:
+            self.sensor_stamps[name] = t
 
     def check_stale_sensors(self, now_t, required=('imu', 'costmap', 'traversability', 'tf')):
         """Return name of the first stale sensor, or None if all required sensors are fresh."""
+        now_t = float(now_t)
+        if now_t <= 0.0:
+            return None
         limit = float(self.cfg['sensor_stale_sec'])
         for name in required:
             last = self.sensor_stamps.get(name)
             if last is None:
                 return f'{name} (never received)'
-            if float(now_t) - last > limit:
-                return f'{name} (stale {float(now_t) - last:.1f}s > {limit:.1f}s)'
+            if now_t - last > limit:
+                return f'{name} (stale {now_t - last:.1f}s > {limit:.1f}s)'
         return None
 
     def update(self, t, pose_xyz=None, tilt_deg=None, imu_wx=0.0, imu_wy=0.0):

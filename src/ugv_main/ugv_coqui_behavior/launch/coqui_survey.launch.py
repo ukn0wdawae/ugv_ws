@@ -59,7 +59,8 @@ def merged_file(base_path, overlay, name, use_sim_time_bool=True):
 
 
 def _build_nav2_nodes(nav2_yaml, use_sim_time_bool, use_collision_monitor):
-    """Start Nav2 lifecycle nodes with velocity_smoother -> collision_monitor -> /cmd_vel safety net."""
+    """Start Nav2 lifecycle nodes with velocity_smoother -> collision_monitor -> /cmd_vel safety net.
+    The path controller reaches it through speed_governor, which slows its command for uneven ground."""
     remappings = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
     vel_out = 'cmd_vel_smoothed' if use_collision_monitor else 'cmd_vel'
     lifecycle_nodes = [
@@ -77,7 +78,13 @@ def _build_nav2_nodes(nav2_yaml, use_sim_time_bool, use_collision_monitor):
             executable='controller_server',
             output='screen',
             parameters=[nav2_yaml],
-            remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
+            remappings=remappings + [('cmd_vel', 'cmd_vel_path')],
+        ),
+        Node(
+            package='ugv_traversability',
+            executable='speed_governor',
+            name='speed_governor',
+            output='screen',
         ),
         Node(
             package='nav2_smoother',

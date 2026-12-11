@@ -182,7 +182,7 @@ def test_closed_loop_descent_weaves_around_boulders_to_flat_ground(init_yaw_deg,
 
 
 def test_hud_formats_slope_descent_state():
-    lines = sv.hud_text('SLOPE_DESCENT', {'tilt_deg': 27.4, 'direction': 'reverse'}, 2, 185.0, 10, 70)
+    lines = sv.hud_text('SLOPE_DESCENT', {'tilt_deg': 27.4, 'direction': 'reverse'}, 2, 185.0, 14.3)
     assert any('SLOPE_DESCENT' in line and '27 deg' in line and 'reverse' in line for line in lines)
     assert all(len(line) <= sv.HUD_LINE_CHARS for line in lines)
 

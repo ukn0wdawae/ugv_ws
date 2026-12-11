@@ -145,6 +145,10 @@ local_costmap:
       height: 6
       resolution: 0.05
       footprint: "[ [0.15, 0.12], [0.15, -0.12], [-0.15, -0.12], [-0.15, 0.12] ]"
+      # Nav2 pads the footprint by 0.01 m unless told otherwise. The padded corner reaches 0.241 m, past the 0.24 m the
+      # terrain node clears around the robot: one grass cell there put a standing robot "in collision", so DWB, BackUp and
+      # Spin all refused to move (30 of 30 standing failures, 2026-12-10). Obstacles are already widened by step_radius.
+      footprint_padding: 0.0
       # StaticLayer runs FIRST with use_maximum: false, then obstacle_layer max-combines on top
       # (combination_method: 1). This prevents StaticLayer NO_INFORMATION (255) from winning std::max
       # and erasing obstacle_layer cells, while keeping graded slope costs intact.
@@ -185,7 +189,7 @@ local_costmap:
           raytrace_max_range: 5.0
           raytrace_min_range: 0.0
           obstacle_max_range: 4.0
-          obstacle_min_range: 0.2
+          obstacle_min_range: 0.24
         ground_cloud:
           topic: /terrain_traversability/ground
           min_obstacle_height: -10.0
@@ -209,6 +213,7 @@ global_costmap:
       use_sim_time: true
       transform_tolerance: 0.2
       footprint: "[ [0.15, 0.12], [0.15, -0.12], [-0.15, -0.12], [-0.15, 0.12] ]"
+      footprint_padding: 0.0       # as in local_costmap
       resolution: 0.1
       track_unknown_space: true
       # StaticLayer MUST run BEFORE obstacle_layer with use_maximum: false:
@@ -251,7 +256,7 @@ global_costmap:
           raytrace_max_range: 6.0
           raytrace_min_range: 0.0
           obstacle_max_range: 5.0
-          obstacle_min_range: 0.2
+          obstacle_min_range: 0.24
         ground_cloud:
           topic: /terrain_traversability/ground
           min_obstacle_height: -10.0

@@ -32,7 +32,7 @@ terrain_traversability:
     max_depth_below_robot: 12.0     # retain lower-hillside / valley-floor hits so steep downhill drop-offs are detected
     self_filter_box: [-0.16, 0.16, -0.13, 0.13, 0.35]   # robot body (x0,x1,y0,y1,zmax) in robot_frame
     footprint_radius: 0.12          # cells under the robot are ground (on the robot's base plane)
-    footprint_clear_radius: 0.20    # clamp cost inside chassis disc (strictly > inscribed radius 0.12 + 0.035 m)
+    footprint_clear_radius: 0.24    # clamp cost inside [+-0.15, +-0.12] corner disc (0.192 m + 0.035 m 5 cm cell half-diag)
     footprint_max_cost: 50          # keeps slope cost up to 50 while preventing lethal bleed onto standing cell
     footprint_follow_slope: true    # false = old flat disc at robot height
     exact_pose: true                # place each cloud with the pose AT ITS STAMP (park + retry), never the latest
@@ -50,25 +50,39 @@ terrain_traversability:
     recenter_distance: 0.5          # m
 
     # Features
-    plane_radius: 0.15              # m, half-size of plane-fit window (slope / roughness)
+    plane_radius: 0.15              # m, half-size of plane-fit window (slope)
     step_radius: 0.10               # m, half-size of step window
     step_outlier_trim: 1            # trim single-cell attitude/lidar spikes when >= 5 cells exist in window
     min_valid_ratio: 0.3
+    # A window whose measured cells lie along one line (one lidar ring at 2-4 m) cannot tell a slope or a
+    # step from ring noise: it is left unknown until more of it is seen, instead of speckling lethal cells.
+    min_step_cells: 6               # measured cells needed in the step window
+    min_support_spread_m: 0.035     # m, spread of those cells across their main direction (2-D support)
+    far_plane_radius: 0.55          # m, multi-ring 3D lidar plane fit beyond 2 m camera cutoff
+    far_min_cells: 12               # min cells for multi-ring plane fit
+    far_min_spread_m: 0.09          # min 2D minor-axis spread (m) so single 1D rings stay unknown (-1)
+    far_max_residual_m: 0.030       # m, rings joined by that fit must lie on one plane (not a surface-roughness cost)
+    ring_bridge_max_gap_m: 1.60     # max unobstructed radial gap (m) bridged between collinear smooth rings
 
-    # Cost thresholds: below *_safe -> 0, at/above *_critical -> lethal (100)
-    slope_safe_deg: 8.0             # flat trails (<= 8 deg) stay cost 0; steeper slopes build cost so Nav2 prefers low-slope routes
+    # Only elevation changes cost anything (no roughness, no graded step): flat trails are 0, drivable slopes ramp
+    # from slope_safe_deg up to slope_max_cost so plans and goals keep off the foothill border, and what the robot
+    # cannot drive is lethal (100).
+    slope_safe_deg: 8.0             # up to here cost 0 (flat trails, small dents)
     slope_critical_deg: 23.0        # blocks >=23 deg off-road hillsides while keeping the entire 151 m switchback road open
-    step_safe: 0.02
-    step_critical: 0.045
-    roughness_safe: 0.010
-    roughness_critical: 0.030
-    weight_slope: 1.0
-    weight_step: 1.0
-    weight_roughness: 1.0
+    slope_max_cost: 82              # cost just below slope_critical_deg; under the survey's path_max_cost (87) & single-scan lethal (90)
+    step_critical: 0.045            # m, ~ wheel radius
+
+    # Speed on uneven ground (rocking.py). The ~10 cm edge between trail and forest floor is drivable and costs ~0, but at
+    # full speed it tipped the nose 18-20 deg and back within a second. speed_governor slows the controller's
+    # command for such spots (~/drive_speed_limit); the cost map does not change.
+    rocking_max_rate_dps: 6.0       # deg/s the body may tip at, from the mapped ground (lower = gentler, 0 = off)
+    rocking_min_speed: 0.18         # m/s, never slower than this
+    rocking_max_speed: 0.65         # m/s, same as max_vel_x of the controller
+    rocking_lookahead: 1.00         # m ahead that is checked, along the arc being driven
 
     # Outputs
     publish_rate: 8.0
-    global_map_length: 110.0        # m, persistent coarse slope-cost grid for Nav2 global_costmap
+    global_map_length: 180.0        # m, persistent coarse slope-cost grid for Nav2 global_costmap (covers 87 m hill span)
     global_resolution: 0.20         # m
     global_publish_rate: 2.0        # Hz
     global_max_cost: 90             # single-scan cap (<100); confirmed steep slopes graduate to 100

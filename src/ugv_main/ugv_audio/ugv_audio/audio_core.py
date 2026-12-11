@@ -646,7 +646,7 @@ def randomize_truth_scenario(truth_doc: dict, seed: int, survey_area=None,
     obstacles = scenes.get(f'{pref}_obstacles', np.zeros((0, 4))) if pref else np.zeros((0, 4))
 
     if survey_area is None and pref == 'forest':
-        survey_area = [18.0, 50.0, -15.0, 15.0]
+        survey_area = [18.0, 48.5, -15.0, 15.0]   # as profiles/forest.yaml (the terrain ends at x = 49.31)
     elif survey_area is None and pref == 'hill':
         survey_area = [-39.0, 48.0, -16.5, 16.5]
     elif survey_area is None and pref == 'park':

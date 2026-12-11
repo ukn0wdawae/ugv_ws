@@ -1,4 +1,4 @@
-"""Offline tests for what the Coqui survey shows in RViz (survey_viz: HUD text, bearing rays, stations; no ROS).
+"""Offline tests for what the Coqui survey shows in RViz (survey_viz: HUD text, bearing rays, terrain; no ROS).
 
     cd src/ugv_main/ugv_coqui_behavior && python3 -m pytest test/test_survey_viz.py -q
 """
@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from ugv_coqui_behavior import survey_planning as sp  # noqa: E402
 from ugv_coqui_behavior import survey_viz as sv  # noqa: E402
 
 # every state coqui_survey_node.set_state() uses, plus the initial one
@@ -53,60 +52,68 @@ def test_mmss(seconds, text):
 
 # -------------------------------------------------------------------------------------------- HUD
 def test_hud_examples():
-    explore = sv.hud_text('EXPLORE', {'goal': [31.0, -4.0], 'path_m': 12.34, 'uncovered': 9}, 2, 331.2, 7, 23)
-    assert explore == ['EXPLORE -> station (31.0, -4.0), path 12.3 m', 'frogs recorded: 2   stations 7/23   05:31']
-    frontier = sv.hud_text('EXPLORE', {'mode': 'frontier', 'goal': [31.0, -4.0], 'path_m': 5.2}, 2, 331.2, 7, 23)
-    assert frontier[0] == 'EXPLORE -> frontier (31.0, -4.0), path 5.2 m'
+    explore = sv.hud_text('EXPLORE', {'goal': [31.0, -4.0], 'path_m': 12.34, 'mode': 'coverage'}, 2, 331.2, 64.4)
+    assert explore == ['EXPLORE -> unheard ground (31.0, -4.0), path 12.3 m', 'bringing mapped ground into earshot',
+                       'frogs recorded: 2   heard 64%   05:31']
+    frontier = sv.hud_text('EXPLORE', {'mode': 'frontier', 'goal': [31.0, -4.0], 'path_m': 5.2}, 2, 331.2, 64)
+    assert frontier[:2] == ['EXPLORE -> frontier (31.0, -4.0), path 5.2 m', 'into new ground']
     hunt = sv.hud_text('HUNT', {'step': 3, 'obs': 14, 'est': [31.24, -4.0, 3.1], 'inliers': 9, 'places': 3,
-                                'parallax_deg': 12.4, 'unc_m': 0.8}, 1, 100, 3, 23)
+                                'parallax_deg': 12.4, 'unc_m': 0.8}, 1, 100, 30)
     assert hunt[:2] == ['HUNT step 3: 9 bearings from 3 places, parallax 12 deg',
                         'estimate +/-0.80 m at (31.2, -4.0, 3.1)']
-    first = sv.hud_text('HUNT', {'bearing_deg': 135, 'heard_at': [40.1, 2.0]}, 0, 50, 1, 23)
+    first = sv.hud_text('HUNT', {'bearing_deg': 135, 'heard_at': [40.1, 2.0]}, 0, 50, 10)
     assert first[0] == 'HUNT new call: bearing 135 deg at (40.1, 2.0)'
-    no_fix = sv.hud_text('HUNT', {'step': 1, 'obs': 4, 'est': [30.0, 1.0, 2.9]}, 0, 60, 1, 23)
+    no_fix = sv.hud_text('HUNT', {'step': 1, 'obs': 4, 'est': [30.0, 1.0, 2.9]}, 0, 60, 10)
     assert no_fix[0] == 'HUNT step 1: 4 bearings, no cross-bearing fix yet'
-    assert sv.hud_text('LISTEN', {'at': [40.12, 2.0], 'listen_s': 8.0}, 0, 0, 0, 23)[0] == 'LISTEN 8 s at (40.1, 2.0)'
-    assert sv.hud_text('PHOTO', {'vantage': 'reached'}, 1, 0, 0, 23)[:2] == [
+    assert sv.hud_text('LISTEN', {'at': [40.12, 2.0], 'listen_s': 4.0}, 0, 0, 0)[0] == 'LISTEN 4 s at (40.1, 2.0)'
+    assert sv.hud_text('START', {'area_m2': 840, 'home': [20.0, 0.0]}, 0, 0)[0] == 'START: 840 m2 to cover from (20.0, 0.0)'
+    assert sv.hud_text('VANTAGE', {'step': 'approach', 'goal': [30.0, 1.0], 'path_m': 6.1}, 0, 0)[0] \
+        == 'VANTAGE approach -> (30.0, 1.0), path 6.1 m'
+    assert sv.hud_text('PHOTO', {'vantage': 'reached'}, 1, 0, 0)[:2] == [
         'PHOTO coqui_002: aiming the pan-tilt camera', 'vantage: reached']
-    assert sv.hud_text('RECORDED', {'id': 'coqui_002', 'pos': [31.2, -4.0, 3.1], 'visual': True}, 2, 0, 0, 23)[:2] \
+    assert sv.hud_text('RECORDED', {'id': 'coqui_002', 'pos': [31.2, -4.0, 3.1], 'visual': True}, 2, 0, 0)[:2] \
         == ['RECORDED coqui_002 (photo)', 'at (31.2, -4.0, 3.1)']
-    assert sv.hud_text('RECORDED', {'id': 'coqui_002', 'visual': False}, 2, 0, 0, 23)[0] \
+    assert sv.hud_text('RECORDED', {'id': 'coqui_002', 'visual': False}, 2, 0, 0)[0] \
         == 'RECORDED coqui_002 (no photo)'
-    assert sv.hud_text('DONE', {'result': 'area covered'}, 6, 3700, 23, 23) == [
-        'DONE: area covered', 'frogs recorded: 6   stations 23/23   1:01:40']
+    assert sv.hud_text('DONE', {'result': 'area covered'}, 6, 3700, 100.0) == [
+        'DONE: area covered', 'frogs recorded: 6   heard 100%   1:01:40']
 
 
 def test_hud_accepts_info_as_set_state_publishes_it():
     """set_state() adds state, t and frogs_found to the info; they must not disturb the HUD."""
-    info = {'goal': [31.0, -4.0], 'path_m': 12.3, 'uncovered': 9, 'state': 'EXPLORE', 't': 1234.5, 'frogs_found': 2}
-    assert sv.hud_text('EXPLORE', info, 2, 331, 7, 23)[0] == 'EXPLORE -> station (31.0, -4.0), path 12.3 m'
+    info = {'goal': [31.0, -4.0], 'path_m': 12.3, 'mode': 'coverage', 'heard_pct': 40, 'state': 'EXPLORE',
+            't': 1234.5, 'frogs_found': 2}
+    assert sv.hud_text('EXPLORE', info, 2, 331, 40)[0] == 'EXPLORE -> unheard ground (31.0, -4.0), path 12.3 m'
 
 
 @pytest.mark.parametrize('state', STATES + ['SOMETHING_NEW', '', None])
 def test_hud_missing_info_keys(state):
     for info in ({}, None, {'state': state, 't': 12.0, 'frogs_found': 0}):
-        lines = sv.hud_text(state, info, 0, 0.0, 0, 0)
+        lines = sv.hud_text(state, info, 0, 0.0)
         check_hud(lines)
-        assert lines[-1] == 'frogs recorded: 0   00:00'      # no station count before the stations exist
+        assert lines[-1] == 'frogs recorded: 0   00:00'      # no coverage share before the coverage map exists
+        assert sv.hud_text(state, info, 0, 0.0, 0.0)[-1] == 'frogs recorded: 0   heard 0%   00:00'
 
 
 def test_hud_malformed_values():
     bad = {'goal': 'abc', 'path_m': None, 'at': [1.0], 'home': 5, 'est': [1.0, float('nan'), 2.0], 'step': 'x',
            'inliers': 'many', 'places': [], 'parallax_deg': float('inf'), 'unc_m': 'small', 'heard_at': {},
            'bearing_deg': object(), 'attempt': None, 'line_of_sight': None, 'id': None, 'pos': None,
-           'listen_s': None, 'reason': None, 'outcome': None, 'result': None}
+           'listen_s': None, 'reason': None, 'outcome': None, 'result': None, 'area_m2': 'big', 'mode': None}
     for state in STATES:
-        check_hud(sv.hud_text(state, bad, None, None, None, None))
-    assert sv.hud_text('EXPLORE', bad, 0, 0, 0, 0)[0] == 'EXPLORE -> station'
-    assert sv.hud_text('LISTEN', bad, 0, 0, 0, 0)[0] == 'LISTEN'
-    assert sv.hud_text('DONE', bad, 0, 0, 0, 0)[0] == 'DONE'
+        check_hud(sv.hud_text(state, bad, None, None, None))
+        check_hud(sv.hud_text(state, bad, None, None, float('nan')))
+    assert sv.hud_text('EXPLORE', bad, 0, 0, 0)[0] == 'EXPLORE -> unheard ground'
+    assert sv.hud_text('LISTEN', bad, 0, 0, 0)[0] == 'LISTEN'
+    assert sv.hud_text('DONE', bad, 0, 0, 0)[0] == 'DONE'
+    assert sv.hud_text('DONE', bad, 0, 0, 'x')[-1] == 'frogs recorded: 0   00:00'
 
 
 def test_hud_is_plain_ascii_single_lines_and_cut_to_length():
-    lines = sv.hud_text('DONE', {'result': 'área cubierta ✓\nsecond line'}, 1, 10, 1, 2)
+    lines = sv.hud_text('DONE', {'result': '\u00e1rea cubierta \u2713\nsecond line'}, 1, 10, 50)
     check_hud(lines)
     assert lines[0] == 'DONE: ?rea cubierta ? second line'
-    cut = sv.hud_text('HUNT_END', {'outcome': 'x' * 300}, 0, 0, 0, 0)
+    cut = sv.hud_text('HUNT_END', {'outcome': 'x' * 300}, 0, 0, 0)
     check_hud(cut)
     assert cut[0].endswith('...') and len(cut[0]) == sv.HUD_LINE_CHARS
 
@@ -115,12 +122,15 @@ def test_hud_lines_stay_short_with_large_numbers():
     big = {'step': 123, 'obs': 4567, 'est': [-1234.5, -1234.5, -123.4], 'inliers': 4567, 'places': 99,
            'parallax_deg': 179.9, 'unc_m': 123.456, 'goal': [-1234.5, -1234.5], 'path_m': 12345.6,
            'at': [-1234.5, -1234.5], 'home': [-1234.5, -1234.5], 'heard_at': [-1234.5, -1234.5],
-           'bearing_deg': -179.9, 'stations_to_cover': 9999, 'attempt': 4, 'line_of_sight': False,
+           'bearing_deg': -179.9, 'area_m2': 999999, 'attempt': 4, 'line_of_sight': False,
            'candidates': 6, 'fails': 12, 'id': 'coqui_123', 'pos': [-1234.5, -1234.5, -123.4], 'visual': True,
-           'vantage': 'reached (no clear line of sight on costmap)', 'listen_s': 8.0,
-           'outcome': 'converged (robot stuck)', 'result': 'no reachable stations left'}
+           'vantage': 'not reached (no viewpoint within 4.0 m reachable)', 'listen_s': 8.0,
+           'reason': 'costmap closed in around the robot', 'mode': 'coverage',
+           'outcome': 'located, photo deferred (no reachable viewpoint within 4.0 m yet)',
+           'result': 'area covered (123 m2 of drivable ground seen but not reachable)'}
     for state in STATES:
-        check_hud(sv.hud_text(state, big, 999, 10 ** 6, 999, 999))
+        for step in (123, 'approach', 'alt_side'):
+            check_hud(sv.hud_text(state, dict(big, step=step), 999, 10 ** 6, 100.0))
 
 
 # ----------------------------------------------------------------------------------- bearing rays
@@ -190,35 +200,6 @@ def test_rays_skip_bad_observations_and_ignore_a_bad_estimate():
     for bad_est in ([1.0, 2.0], [np.nan, 0.0, 0.0], [[1.0, 2.0, 3.0, 4.0]]):
         segs = sv.ray_segments([good], [True], bad_est)
         assert segs[0][1] == pytest.approx((0.0, 0.0, 8.0)) and segs[0][2] == 'inlier'
-
-
-# --------------------------------------------------------------------------------------- stations
-def test_station_status():
-    cells = [(21.0, -12.0), (27.0, -12.0), (33.0, -12.0), (39.0, -12.0)]
-    listened = [(21.5, -11.0)]
-    failed = [(27.5, -13.0), (21.0, -12.5)]          # the second lies on a covered cell: covered wins
-    assert sv.station_status(cells, listened, 2.0, failed, 3.0) == [
-        (21.0, -12.0, 'covered'), (27.0, -12.0, 'unreachable'), (33.0, -12.0, 'open'), (39.0, -12.0, 'open')]
-
-
-def test_station_status_edge_cases():
-    assert sv.station_status([], [(0.0, 0.0)], 7.0, [(0.0, 0.0)], 1.0) == []
-    assert sv.station_status([(1, 2)], [], 7.0, [], 1.0) == [(1.0, 2.0, 'open')]
-    assert sv.station_status([(0.0, 0.0)], [(7.0, 0.0)], 7.0, [], 1.0) == [(0.0, 0.0, 'open')]   # strictly inside
-    st = sv.station_status([(np.float64(3.0), np.float64(4.0))], [], 7.0, [], 1.0)
-    assert st == [(3.0, 4.0, 'open')] and type(st[0][0]) is float
-
-
-def test_station_status_agrees_with_the_planner():
-    """'open' stations are exactly those survey_planning.station_candidates still offers (no costmap, no
-    failures), so the RViz view shows what the mission will do."""
-    cells = sp.coverage_cells([18.0, 50.0, -15.0, 15.0], 6.0)
-    listened = [(40.0, 2.0), (30.0, -5.0), (22.0, 10.0), (47.9, 2.1)]
-    offered = {c for _, c in sp.station_candidates((48.0, 2.1), cells, listened, 7.0, [], None,
-                                                   {'failed_radius_m': 1.0})}
-    status = sv.station_status(cells, listened, 7.0, [], 1.0)
-    assert {(x, y) for x, y, s in status if s == 'open'} == offered
-    assert {s for _, _, s in status} == {'open', 'covered'}
 
 
 # ------------------------------------------------------------------------------- paths on the terrain

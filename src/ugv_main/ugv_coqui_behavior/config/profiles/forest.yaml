@@ -9,7 +9,9 @@ survey:
     ros__parameters:
       # The area the operator asks to survey (map frame). In the field this is drawn on a map before
       # the mission; it says nothing about where frogs are.
-      survey_area: [18.0, 50.0, -15.0, 15.0]
+      # East edge 0.8 m inside the end of the terrain mesh (x = 49.31): beyond it there is no ground at all,
+      # which the lidar cannot tell from unseen ground (the robot drove off it at x ~ 49.7 with the edge at 50.0).
+      survey_area: [18.0, 48.5, -15.0, 15.0]
       max_mission_sec: 3600.0
 nav2:
   local_costmap:

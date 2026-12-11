@@ -388,7 +388,7 @@ Visualization Manager:
       Displays:
         - Class: rviz_default_plugins/MarkerArray
           Enabled: true
-          Name: Survey - frogs, stations, estimate, rays, goal, status (/coqui_survey/markers)
+          Name: Survey - frogs, coverage, estimate, rays, goal, status (/coqui_survey/markers)
           Namespaces:
             {}
           Topic:

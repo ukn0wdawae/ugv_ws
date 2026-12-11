@@ -20,12 +20,13 @@ setup(
     zip_safe=True,
     maintainer='ugv',
     maintainer_email='user@example.com',
-    description='Terrain traversability estimation (elevation map -> slope/step/roughness cost)',
+    description='Terrain traversability estimation (elevation map -> slope/step/drop-off cost)',
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'traversability_node = ugv_traversability.traversability_node:main',
+            'speed_governor = ugv_traversability.speed_governor:main',
             'traversability_snapshot = ugv_traversability.snapshot:main',
         ],
     },

@@ -8,6 +8,7 @@ Publishes
   ~/elevation_cloud   sensor_msgs/PointCloud2 x,y,z(elevation),intensity(cost) for RViz, frame = fixed_frame
   ~/obstacles         sensor_msgs/PointCloud2 lethal cells, frame = robot_frame   -> Nav2 obstacle_layer (marking)
   ~/ground            sensor_msgs/PointCloud2 traversable cells, frame = robot_frame -> Nav2 obstacle_layer (clearing)
+  ~/drive_speed_limit std_msgs/Float32        highest speed for the trail edges and bumps ahead (rocking.py) -> speed_governor
 """
 
 import array
@@ -16,6 +17,7 @@ import time
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -23,13 +25,16 @@ from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Imu, PointCloud2, PointField
+from std_msgs.msg import Float32
+from std_srvs.srv import Empty
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .cloud_utils import apply, cloud_to_xyz, quat_to_rot, rot_to_rpy, rpy_to_rot, transform_to_matrix, \
     xyz_to_cloud_fields
-from .elevation_map import RollingCostGrid, RollingElevationMap, anchor_height_step, height_shift, \
+from .elevation_map import MotionClock, RollingCostGrid, RollingElevationMap, anchor_height_step, height_shift, \
     transform_xy_grid
 from .features import TraversabilityParams, clamp_footprint_cost, compute_traversability
+from .rocking import RockingParams, rocking_speed_limit
 
 
 class TraversabilityNode(Node):
@@ -60,7 +65,7 @@ class TraversabilityNode(Node):
         self.footprint_radius = float(d('footprint_radius', 0.12).value)
         # clamp computed cost inside the robot's own chassis disc to non-lethal so adjacent
         # obstacles cannot bleed cost=100 onto the robot's standing cell via the +/-0.15 m window
-        self.footprint_clear_radius = float(d('footprint_clear_radius', 0.16).value)
+        self.footprint_clear_radius = float(d('footprint_clear_radius', 0.24).value)
         self.footprint_max_cost = int(d('footprint_max_cost', 50).value)
         # fill the footprint on the robot's (tilted) base plane rather than a flat disc
         self.footprint_follow_slope = bool(d('footprint_follow_slope', True).value)
@@ -83,24 +88,27 @@ class TraversabilityNode(Node):
         p.step_radius = float(d('step_radius', p.step_radius).value)
         p.step_outlier_trim = int(d('step_outlier_trim', 1).value)
         p.min_valid_ratio = float(d('min_valid_ratio', p.min_valid_ratio).value)
+        p.min_step_cells = int(d('min_step_cells', p.min_step_cells).value)
+        p.min_support_spread_m = float(d('min_support_spread_m', p.min_support_spread_m).value)
         p.slope_safe_deg = float(d('slope_safe_deg', p.slope_safe_deg).value)
         p.slope_critical_deg = float(d('slope_critical_deg', p.slope_critical_deg).value)
-        p.step_safe = float(d('step_safe', p.step_safe).value)
+        p.slope_max_cost = int(d('slope_max_cost', p.slope_max_cost).value)
         p.step_critical = float(d('step_critical', p.step_critical).value)
-        p.roughness_safe = float(d('roughness_safe', p.roughness_safe).value)
-        p.roughness_critical = float(d('roughness_critical', p.roughness_critical).value)
+        p.far_plane_radius = float(d('far_plane_radius', p.far_plane_radius).value)
+        p.far_min_cells = int(d('far_min_cells', p.far_min_cells).value)
+        p.far_min_spread_m = float(d('far_min_spread_m', p.far_min_spread_m).value)
+        p.far_max_residual_m = float(d('far_max_residual_m', p.far_max_residual_m).value)
+        p.ring_bridge_max_gap_m = float(d('ring_bridge_max_gap_m', p.ring_bridge_max_gap_m).value)
         p.dropoff_min_depth = float(d('dropoff_min_depth', p.dropoff_min_depth).value)
         p.dropoff_max_range = float(d('dropoff_max_range', p.dropoff_max_range).value)
         p.convex_horizon_range = float(d('convex_horizon_range', p.convex_horizon_range).value)
         p.convex_min_slope_deg = float(d('convex_min_slope_deg', p.convex_min_slope_deg).value)
-        p.weights = {'slope': float(d('weight_slope', 1.0).value),
-                     'step': float(d('weight_step', 1.0).value),
-                     'roughness': float(d('weight_roughness', 1.0).value)}
         self.params = p
         self.map = RollingElevationMap(length=float(d('map_length', 8.0).value), resolution=p.resolution,
                                        alpha=float(d('fusion_alpha', 0.4).value),
                                        max_age=float(d('max_age', 20.0).value),
                                        recenter_dist=float(d('recenter_distance', 0.5).value))
+        self.motion_clock = MotionClock()
         self.global_map = RollingCostGrid(
             length=float(d('global_map_length', 110.0).value),
             resolution=float(d('global_resolution', 0.20).value),
@@ -111,9 +119,24 @@ class TraversabilityNode(Node):
         self.global_publish_rate = float(d('global_publish_rate', 2.0).value)
         self._last_global_pub = 0.0
         self._global_active_frame = None
+        self._T_gm_ref = None
+        self.z_fast_anchor_thresh = float(d('z_fast_anchor_thresh', 0.04).value)
+
+        # Speed for uneven ground on the way (trail edges, humps); speed_governor applies it to the controller's command.
+        rp = RockingParams()
+        rp.max_rate_dps = float(d('rocking_max_rate_dps', rp.max_rate_dps).value)      # <= 0 switches it off
+        rp.min_speed = float(d('rocking_min_speed', rp.min_speed).value)
+        rp.max_speed = float(d('rocking_max_speed', rp.max_speed).value)
+        rp.lookahead = float(d('rocking_lookahead', rp.lookahead).value)
+        self.rocking = rp
+        self.speed_limit = rp.min_speed
+        self.command = None       # (receipt time, vx, wz) the path controller wants
 
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        # TF is received on its own node and thread. On this node's single thread it waits behind every map computation,
+        # and once that takes most of the publish period the poses arrive too late: clouds were parked and dropped (143
+        # of 160 in one 10 s window) and the rover drove on obstacles several seconds old.
+        self.tf_listener = TransformListener(self.tf_buffer, None, spin_thread=True)
         self.static_cache = {}
         self.imu_rp = None
         self.imu_buf = deque(maxlen=250)  # (stamp_s, roll, pitch) for time-aligned attitude lookup
@@ -157,6 +180,11 @@ class TraversabilityNode(Node):
         self.pub_elev = self.create_publisher(PointCloud2, '~/elevation_cloud', 2)
         self.pub_obst = self.create_publisher(PointCloud2, '~/obstacles', 2)
         self.pub_ground = self.create_publisher(PointCloud2, '~/ground', 2)
+        if rp.max_rate_dps > 0.0:
+            self.pub_speed = self.create_publisher(Float32, '~/drive_speed_limit', 1)
+            self.create_subscription(Twist, d('path_command_topic', 'cmd_vel_path').value, self.on_command, 1)
+        self.srv_clear_local = self.create_service(Empty, '~/clear_local', self._on_clear_local)
+        self.srv_clear_global = self.create_service(Empty, '~/clear_global', self._on_clear_global)
         self.create_timer(1.0 / self.publish_rate, self.on_timer)
         self.create_timer(10.0, self.report)
 
@@ -197,6 +225,23 @@ class TraversabilityNode(Node):
                 return (r0 + u * (r1 - r0), p0 + u * (p1 - p0))
         return self.imu_rp
 
+    def on_command(self, msg):
+        self.command = (time.monotonic(), msg.linear.x, msg.angular.z)
+
+    def update_speed_limit(self, T_fr):
+        """Publish how fast the rover may drive what the controller commands now. Lowered at once, raised gradually. While
+        nothing is commanded it stays at the minimum: the next path may start right at an edge, and the controller reaches
+        full speed before the first look at the ground there."""
+        rp = self.rocking
+        limit = rp.min_speed
+        if self.command is not None and time.monotonic() - self.command[0] < 0.5:
+            tf = self._lookup_quiet(self.fixed_frame, self.robot_frame, Time())
+            T = transform_to_matrix(tf.transform) if tf is not None else T_fr
+            limit = rocking_speed_limit(self.map.h, self.map.origin, self.map.res,
+                                        (T[0, 3], T[1, 3], rot_to_rpy(T[:3, :3])[2]), *self.command[1:], rp)
+        self.speed_limit = min(limit, self.speed_limit + 0.5 / self.publish_rate)
+        self.pub_speed.publish(Float32(data=float(self.speed_limit)))
+
     def lookup(self, target, source, stamp, exact=False):
         # Never block the executor: try the exact stamp (optionally waiting tf_timeout, default 0),
         # else (exact=False) fall back to the latest transform.
@@ -223,6 +268,61 @@ class TraversabilityNode(Node):
                 return self.tf_buffer.lookup_transform(target, source, Time())
             except TransformException:
                 return None
+
+    def _sync_odom_slip(self, stamp):
+        """Compensate `self.map` in `fixed_frame` (`odom`) when `global_frame <- fixed_frame` (`map <- odom`)
+        shifts during wheelspin so pre-slip obstacles/hillsides stay locked to true world coordinates."""
+        if not self.global_frame or self.global_frame == self.fixed_frame:
+            return self.fixed_frame, None
+        tf_gm = self._lookup_quiet(self.global_frame, self.fixed_frame, stamp)
+        if tf_gm is None:
+            return self.fixed_frame, None
+        T_gm = transform_to_matrix(tf_gm.transform)
+        if self.map.origin is None or self._T_gm_ref is None:
+            self._T_gm_ref = T_gm.copy()
+            return self.global_frame, T_gm
+        T_delta = np.linalg.inv(T_gm) @ self._T_gm_ref
+        mode, dx, dy = self.map.apply_frame_delta(T_delta)
+        if mode == 'warped':
+            self._T_gm_ref = T_gm.copy()
+        elif mode == 'translated':
+            S_inv = np.eye(4)
+            S_inv[0, 3] = -dx
+            S_inv[1, 3] = -dy
+            self._T_gm_ref = self._T_gm_ref @ S_inv
+        return self.global_frame, T_gm
+
+    def _publish_global_grid_msg(self, g_frame, stamp):
+        if self.global_map.origin is None:
+            return
+        buf = array.array('b')
+        buf.frombytes(np.ascontiguousarray(self.global_map.data, dtype=np.int8).tobytes())
+        gg = OccupancyGrid()
+        gg.header.frame_id = g_frame
+        gg.header.stamp = stamp
+        gg.info.resolution = self.global_map.res
+        gg.info.width = gg.info.height = self.global_map.n
+        gg.info.origin.position.x = float(self.global_map.origin[0])
+        gg.info.origin.position.y = float(self.global_map.origin[1])
+        gg.info.origin.orientation.w = 1.0
+        gg.data = buf
+        self.pub_global_grid.publish(gg)
+
+    def _on_clear_local(self, _req, resp):
+        self.map.reset()
+        self.pending.clear()
+        self._T_gm_ref = None
+        return resp
+
+    def _on_clear_global(self, _req, resp):
+        self.map.reset()
+        self.pending.clear()
+        self._T_gm_ref = None
+        self.global_map.clear_lethals(keep_below=65)
+        g_frame = self._global_active_frame or self.global_frame or self.fixed_frame
+        stamp = self.last_pose[0] if self.last_pose is not None else self.get_clock().now().to_msg()
+        self._publish_global_grid_msg(g_frame, stamp)
+        return resp
 
     def robot_pose(self, stamp, exact=False, update_z=False):
         """(T_compensated, T_tf, tf_msg).  With use_imu_attitude the 2D odometry pose is
@@ -300,7 +400,8 @@ class TraversabilityNode(Node):
                 return
             self.static_cache[key] = transform_to_matrix(tf_rs.transform)
         T_rs = self.static_cache[key]
-        pose = self.robot_pose(Time.from_msg(msg.header.stamp), exact=self.exact_pose, update_z=True)
+        msg_time = Time.from_msg(msg.header.stamp)
+        pose = self.robot_pose(msg_time, exact=self.exact_pose, update_z=True)
         if pose is None:
             return
         T_fr, T_tf, tfm = pose
@@ -313,32 +414,37 @@ class TraversabilityNode(Node):
         x0, x1, y0, y1, z1 = self.self_filter
         inbox = (pts_r[:, 0] > x0) & (pts_r[:, 0] < x1) & (pts_r[:, 1] > y0) & (pts_r[:, 1] < y1) & \
                 (pts_r[:, 2] < z1)
-        pts_f = apply(T_fr, pts_r[~inbox])
-        zr = T_fr[2, 3]
-        pts_f = pts_f[(pts_f[:, 2] < zr + self.max_height_above_robot) &
-                      (pts_f[:, 2] > zr - self.max_depth_below_robot)]
-        stamp = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+        pts_r = pts_r[~inbox]
+        _, _, yaw_fr = rot_to_rpy(T_fr[:3, :3])
+        m_stamp = self.motion_clock.update(T_fr[0, 3], T_fr[1, 3], yaw_fr, msg_time.nanoseconds * 1e-9)
+
+        self._sync_odom_slip(msg_time)
         self.map.move_to(T_fr[0, 3], T_fr[1, 3])
-        self.map.insert(pts_f, stamp, sensor_xy=(T_fr[0, 3], T_fr[1, 3]),
-                        range_weight_scale=self.range_weight_scale,
-                        stabilize_attitude=self.stabilize_attitude)
-        # Odometry height drifts (2D: integrated z_est; 3D: ~1 cm/s while turning), and ground scanned a few seconds ago
-        # would turn into a step next to ground scanned now. Anchor the height to the map's own ground around the robot.
-        # What is published is moved back to the odometry's height (see height_shift), so the terrain, the robot and
-        # everything drawn in RViz stay on the same surface.
+        # Anchor height BEFORE inserting incoming points so rapid 3D EKF odom.z wheelspin climb on a
+        # slope never stamps incoming scans centimetres above existing map ground as fake lethal steps.
+        # What is published is shifted back to T_tf[2, 3] (see height_shift) so RViz & Nav2 fit the TF.
         normal = T_fr[:3, 2] if self.footprint_follow_slope else None
-        zr_foot = zr
+        zr = float(T_fr[2, 3])
         z_map = self.map.ground_height_at(T_fr[0, 3], T_fr[1, 3], normal=normal)
-        dz = anchor_height_step(z_map, zr)
+        dz = anchor_height_step(z_map, zr, fast_thresh=self.z_fast_anchor_thresh)
         if dz != 0.0:
             if self.use_imu_attitude and not self.odom_is_3d:
                 self.z_est += dz
             else:
                 self.z_fix += dz
-            zr_foot = zr + dz
-        elif z_map is not None and abs(z_map - zr) < 0.20:
-            zr_foot = z_map
-        self.map.set_footprint(T_fr[0, 3], T_fr[1, 3], zr_foot, self.footprint_radius, stamp,
+            T_fr = T_fr.copy()
+            T_fr[2, 3] += dz
+            zr += dz
+
+        pts_f = apply(T_fr, pts_r)
+        pts_f = pts_f[(pts_f[:, 2] < zr + self.max_height_above_robot) &
+                      (pts_f[:, 2] > zr - self.max_depth_below_robot)]
+        # cells age on the motion clock: a robot standing still to listen keeps its whole local map
+        self.map.insert(pts_f, m_stamp, sensor_xy=(T_fr[0, 3], T_fr[1, 3]),
+                        range_weight_scale=self.range_weight_scale,
+                        stabilize_attitude=self.stabilize_attitude)
+        zr_foot = z_map if (z_map is not None and abs(z_map - zr) < 0.20) else zr
+        self.map.set_footprint(T_fr[0, 3], T_fr[1, 3], zr_foot, self.footprint_radius, m_stamp,
                                normal=normal)
         self.last_pose = (tfm.header.stamp, T_fr, T_tf)
         self.stats['clouds'] += 1
@@ -351,10 +457,12 @@ class TraversabilityNode(Node):
         if self.map.origin is None or self.last_pose is None:
             return
         t0 = time.perf_counter()
-        now = self.get_clock().now()
-        self.map.expire(now.nanoseconds * 1e-9)
+        self.map.expire(self.motion_clock.time)
         stamp_tf, T_fr, T_tf = self.last_pose
         stamp = stamp_tf
+        g_frame, T_gm = self._sync_odom_slip(Time.from_msg(stamp))
+        if self.rocking.max_rate_dps > 0.0:
+            self.update_speed_limit(T_fr)
         X, Y = self.map.cell_centers()
         layers = compute_traversability(
             self.map.h, self.params, sensor_xy=(T_fr[0, 3], T_fr[1, 3]), X=X, Y=Y)
@@ -373,14 +481,9 @@ class TraversabilityNode(Node):
             (cost >= self.obstacle_cost)
             & ((np.nan_to_num(layers['slope_deg']) >= self.params.slope_critical_deg) | layers['dropoff_lethal'])
         )
-        g_frame = self.fixed_frame
         Xg, Yg, rx_g, ry_g = X, Y, float(T_fr[0, 3]), float(T_fr[1, 3])
-        if self.global_frame and self.global_frame != self.fixed_frame:
-            tf_gm = self._lookup_quiet(self.global_frame, self.fixed_frame, stamp)
-            if tf_gm is not None:
-                g_frame = self.global_frame
-                Xg, Yg, rx_g, ry_g = transform_xy_grid(
-                    transform_to_matrix(tf_gm.transform), X, Y, T_fr[0, 3], T_fr[1, 3])
+        if T_gm is not None:
+            Xg, Yg, rx_g, ry_g = transform_xy_grid(T_gm, X, Y, T_fr[0, 3], T_fr[1, 3])
         if self._global_active_frame is not None and self._global_active_frame != g_frame:
             self.global_map.reset()
         self._global_active_frame = g_frame
@@ -437,9 +540,12 @@ class TraversabilityNode(Node):
         pts = np.stack([X[lethal], Y[lethal], H[lethal]], axis=1)
         self.pub_obst.publish(self.make_cloud(apply(T_inv, pts), self.robot_frame, stamp))
         free = known & ~lethal
-        sub = np.zeros_like(free)
-        sub[::self.ground_stride, ::self.ground_stride] = True
-        free &= sub
+        # Preserve 100% of sparse outer (> 1.8 m) 3D lidar ground-ring cells so 1-cell-thin odd-row/col
+        # rings never get dropped by a 2D lattice mask, while subsampling dense near-field camera cells.
+        far_free = free & (((X - float(T_fr[0, 3])) ** 2 + (Y - float(T_fr[1, 3])) ** 2) > 1.8 ** 2)
+        near_sub = np.zeros_like(free)
+        near_sub[::self.ground_stride, ::self.ground_stride] = True
+        free = far_free | (free & near_sub)
         pts = np.stack([X[free], Y[free], H[free]], axis=1)
         self.pub_ground.publish(self.make_cloud(apply(T_inv, pts), self.robot_frame, stamp))
         self.stats['pub_ms'] += (time.perf_counter() - t0) * 1e3
@@ -458,7 +564,7 @@ class TraversabilityNode(Node):
         m.point_step = step
         m.row_step = step * len(pts)
         m.is_dense = True
-        m.data = data
+        m.data = array.array('B', data)   # bytes would be type-checked one by one in Python: 24 ms per map
         return m
 
     def report(self):

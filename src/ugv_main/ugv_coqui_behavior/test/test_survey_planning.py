@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from ugv_coqui_behavior import survey_planning as sp  # noqa: E402
 
 CFG = {
-    'clearance_m': 0.25, 'lethal_cost': 65, 'snap_search_m': 2.0, 'failed_radius_m': 1.0,
+    'clearance_m': 0.25, 'lethal_cost': 65, 'failed_radius_m': 1.0,
     'step_min_m': 0.8, 'step_max_m': 1.8, 'step_angles': 12, 'keepout_m': 1.2,
     'approach_until_m': 5.0, 'approach_gain_deg_per_m': 6.0, 'step_cost_deg_per_m': 4.0,
     'min_rays': 6, 'min_baseline_m': 1.0, 'max_uncertainty_m': 0.6, 'min_parallax_deg': 15.0, 'min_places': 3,
@@ -146,18 +146,92 @@ def test_vantage_elevated_frog_uses_longer_standoff_and_ignores_low_obstacles():
     assert min(c[2] for c in cands) == pytest.approx(CFG['standoff_elevated_m'])
 
 
-# ------------------------------------------------------------------------- station coverage
-def test_station_candidates_skip_covered_failed_and_snap_to_free():
-    g = world(size=40.0, origin=(-20.0, -20.0))
-    disc(g, 3.0, 3.0, 1.0)                      # bush sitting on a cell centre
-    cells = sp.coverage_cells([-6.0, 6.0, -6.0, 6.0], 6.0)     # centres at +-3
-    out = sp.station_candidates((0, 0), cells, listened=[(-3.0, -3.0)], cover_radius=2.0,
-                                failed=[(-3.0, 3.0)], grid=g, cfg=CFG)
-    goals = [gl for gl, _ in out]
-    assert len(goals) == 2                      # (-3,-3) covered, (-3,3) failed
-    snapped = [gl for gl, c in out if c == (3.0, 3.0)][0]
-    assert g.is_free(snapped[0], snapped[1], CFG['clearance_m'], 65)
-    assert math.hypot(snapped[0] - 3.0, snapped[1] - 3.0) <= CFG['snap_search_m'] + 1e-6
+# ------------------------------------------------------------------------- coverage of drivable ground
+def test_viewpoints_never_farther_than_photo_range():
+    """Regression: photos were taken 8-18 m from frogs behind obstacles (fallback radii up to 8 m)."""
+    g = world()
+    frog = (3.0, 0.0, 0.05)
+    rect(g, 1.0, 1.3, -3.0, 3.0)                   # a log between robot and frog
+    cfg = dict(CFG, vantage_extra_radii_m=[0.0, 0.5, 1.0, 1.6, 3.0, 6.0], photo_max_range_m=4.0)
+    for kind in ('ground', 'elevated'):
+        cands = sp.vantage_candidates(frog, (0.0, 0.0), kind, g, cfg)
+        assert cands
+        assert all(r <= 4.0 + 1e-6 for _, _, r, _ in cands)
+        assert all(math.hypot(v[0] - frog[0], v[1] - frog[1]) <= 4.0 + 1e-6 for _, v, _, _ in cands)
+    # nothing within range seen free: no viewpoint at all (the node approaches or defers the photo)
+    g.data[:, :] = -1
+    rect(g, -6.0, -2.0, -2.0, 2.0, val=0)          # only the robot's side, > 5 m from the frog, is mapped
+    assert sp.vantage_candidates(frog, (-4.0, 0.0), 'ground', g, cfg, allow_unknown=False) == []
+
+
+def test_approach_points_lead_toward_an_unmapped_frog_over_seen_ground():
+    g = world()
+    g.data[:, :] = -1
+    rect(g, -6.0, 0.5, -3.0, 3.0, val=0)           # mapped so far: west of x = 0.5
+    frog = (4.0, 0.0)
+    cfg = dict(CFG, approach_max_m=8.0)
+    pts = sp.approach_points(frog, (-4.0, 0.0), g, cfg)
+    assert pts
+    d = [math.hypot(x - frog[0], y - frog[1]) for x, y in pts]
+    assert d == sorted(d)                          # nearest to the frog first
+    assert d[0] < 4.5 and all(v >= CFG['keepout_m'] and v <= 8.0 + 1e-6 for v in d)
+    for x, y in pts:
+        assert g.is_free(x, y, CFG['clearance_m'], 65, allow_unknown=False)
+    # never inside a recorded frog's keep-out
+    near = sp.approach_points(frog, (-4.0, 0.0), g, cfg, known=[{'pos': [pts[0][0], pts[0][1], 0.0]}])
+    assert all(math.hypot(x - pts[0][0], y - pts[0][1]) > 0.9 for x, y in near)
+
+
+def test_coverage_map_tracks_drivable_blocked_and_heard_ground():
+    g = world(size=20.0, origin=(-10.0, -10.0))
+    g.data[:, :] = -1
+    rect(g, -4.0, 4.0, -4.0, 4.0, val=0)          # seen and drivable
+    rect(g, 1.0, 4.0, 1.0, 4.0, val=100)          # a seen bush
+    cov = sp.CoverageMap([-8.0, 8.0, -8.0, 8.0], 0.5)
+    cov.update(g, 65)
+    drivable, heard = cov.stats()
+    assert drivable == pytest.approx(64.0 - 9.0, abs=1.0) and heard == 0.0
+    assert cov.state[cov.cell(2.5, 2.5)[::-1]] == cov.BLOCKED
+    assert cov.state[cov.cell(-6.0, -6.0)[::-1]] == cov.UNKNOWN      # never seen: no goal in itself
+    # a later look keeps what the rolling costmap no longer shows
+    g.data[:, :] = -1
+    cov.update(g, 65)
+    assert cov.stats()[0] == pytest.approx(drivable)
+    cov.mark_heard((-2.0, -2.0), 3.0)
+    assert 0.0 < cov.heard_pct() < 100.0
+    assert not cov.unheard_near((-2.0, -2.0), 1.0) and cov.unheard_near((3.5, -3.5), 1.0)
+    # the bush itself is never "unheard ground"
+    assert not cov.unheard_near((2.5, 2.5), 0.4)
+    st = {s for _, _, s in cov.patches(0.0)}
+    assert st == {'heard', 'open'}
+    cov.mark_unreachable((3.5, -3.5), 1.0, until=100.0)
+    assert {s for _, _, s in cov.patches(0.0)} == {'heard', 'open', 'unreachable'}
+    assert cov.any_unreachable(0.0) and not cov.any_unreachable(100.0)
+    cov.mark_heard((0.0, 0.0), 20.0)
+    assert cov.heard_pct() == pytest.approx(100.0) and cov.clusters(0.0) == []
+
+
+def test_coverage_goals_go_to_unheard_drivable_ground_only():
+    g = world(size=20.0, origin=(-10.0, -10.0))
+    g.data[:, :] = -1
+    rect(g, -6.0, 6.0, -1.0, 1.0, val=0)          # a 12 m corridor seen from the middle
+    cov = sp.CoverageMap([-9.0, 9.0, -9.0, 9.0], 0.5)
+    cov.update(g, 65)
+    cov.mark_heard((0.0, 0.0), 3.5)               # the middle has been heard
+    cfg = dict(CFG, frontier_heading_penalty_m=2.0)
+    goals = sp.coverage_goals((0.0, 0.0), 0.0, cov, g, 0.0, cfg)
+    assert len(goals) == 2                         # one per unheard end of the corridor
+    xs = sorted(xy[0] for _, xy, _ in goals)
+    assert xs[0] < -3.0 and xs[1] > 3.0
+    assert goals[0][1][0] > 0.0                    # facing east: the east end first
+    for _, xy, _ in goals:
+        assert g.is_free(xy[0], xy[1], CFG['clearance_m'], 65, allow_unknown=False)
+    # ground Nav2 could not reach waits out its cooldown; nothing open is left once all is heard
+    cov.mark_unreachable((5.0, 0.0), 2.5, until=50.0)
+    assert all(xy[0] < 0.0 for _, xy, _ in sp.coverage_goals((0.0, 0.0), 0.0, cov, g, 0.0, cfg))
+    cov.mark_heard((-5.0, 0.0), 3.5)
+    cov.mark_heard((5.0, 0.0), 3.5)
+    assert sp.coverage_goals((0.0, 0.0), 0.0, cov, g, 100.0, cfg) == []
 
 
 # --------------------------------------------------------------------- robust triangulation
@@ -335,10 +409,31 @@ def test_frontier_candidates_cluster_heading_and_whisper_bias():
     biased = sp.frontier_candidates((0.0, 0.0), 0.0, area, g, [], CFG, weak_rays=[((0.0, 0.0), math.pi, 11.5)])
     assert biased[0][1][0] < -2.0
     assert sp.frontier_still_unknown(biased[0][1], g, 1.0)
-    # filtering to uncovered cells drops frontiers in already-covered areas (e.g. tree shadows)
-    west_only = sp.frontier_candidates((0.0, 0.0), 0.0, area, g, [], CFG,
-                                       uncovered_xy=[(-5.0, 0.0)], cover_radius=4.0)
+    # frontiers with nothing unheard around them add nothing to the survey (e.g. tree shadows in heard ground)
+    cov = sp.CoverageMap(area, 0.5)
+    cov.update(g, 65)
+    cov.mark_heard((6.0, 0.0), 6.0)                # everything east, out to beyond the frontier, has been heard
+    west_only = sp.frontier_candidates((0.0, 0.0), 0.0, area, g, [], CFG, coverage=cov, useful_radius=2.0)
     assert west_only and all(xy[0] < 0.0 for _, xy, _ in west_only)
+    # ... and so do frontiers with only a sliver of unheard ground near them (the edge of a listening circle)
+    cov2 = sp.CoverageMap(area, 0.5)
+    cov2.update(g, 65)
+    cov2.mark_heard((0.0, 0.0), 30.0)             # all heard but a 1 m2 sliver east and 9 m2 west
+    for x0, x1 in ((5.5, 6.5), (-7.5, -4.5)):
+        ix0, iy0 = cov2.cell(x0 + 0.01, -0.49 if x0 > 0 else -1.49)
+        ix1, iy1 = cov2.cell(x1 - 0.01, 0.49 if x0 > 0 else 1.49)
+        cov2.heard[iy0:iy1 + 1, ix0:ix1 + 1] = False
+    assert cov2.unheard_area_near((6.0, 0.0), 2.0) == pytest.approx(1.0)
+    strict = sp.frontier_candidates((0.0, 0.0), 0.0, area, g, [], dict(CFG, frontier_min_unheard_m2=4.0),
+                                    coverage=cov2, useful_radius=4.0)
+    assert strict and all(xy[0] < 0.0 for _, xy, _ in strict)    # only the west frontier is worth the trip
+    lax = sp.frontier_candidates((0.0, 0.0), 0.0, area, g, [], dict(CFG, frontier_min_unheard_m2=0.5),
+                                 coverage=cov2, useful_radius=4.0)
+    assert any(xy[0] > 0.0 for _, xy, _ in lax)
+    # a located frog still waiting for its photo pulls exploration toward it
+    pulled = sp.frontier_candidates((0.0, 0.0), 0.0, area, g, [], dict(CFG, frontier_attract_bonus_m=8.0),
+                                    attractors=[(-6.0, 0.0)])
+    assert pulled[0][1][0] < -2.0
 
 
 def test_adaptive_baseline_steps_fit_tight_corridor_and_scale_with_range():
@@ -623,3 +718,157 @@ def test_next_home_waypoints_in_window_blocked_by_unknown_follows_breadcrumbs():
         g.data[(X - rx) ** 2 + (Y - ry) ** 2 <= 4.8 ** 2] = 0
 
     assert math.hypot(rx - home[0], ry - home[1]) <= 1.0, f'ended at ({rx:.2f}, {ry:.2f}) instead of {home}'
+
+
+# ------------------------------------------------------------------ resuming a frontier after a listening stop
+def test_resume_first_keeps_the_frontier_it_was_driving_to():
+    # robot half way across the map toward (30, 0); after its listening stop a frontier the other way scores best
+    cands = [(0.0, 12.0, 'frontier'), (29.6, 0.5, 'frontier'), (20.0, -6.0, 'coverage')]
+    out = sp.resume_first(cands, (15.0, 0.0), (30.0, 0.0))
+    assert out[0] == (29.6, 0.5, 'frontier')
+    assert sorted(out) == sorted(cands)
+
+
+def test_resume_first_takes_a_frontier_that_opened_beside_the_route():
+    cands = [(17.0, 2.0, 'frontier'), (29.6, 0.5, 'frontier')]
+    assert sp.resume_first(cands, (15.0, 0.0), (30.0, 0.0))[0] == (17.0, 2.0, 'frontier')
+
+
+def test_resume_first_without_the_old_frontier_changes_nothing():
+    cands = [(0.0, 12.0, 'frontier'), (20.0, -6.0, 'coverage')]
+    assert sp.resume_first(cands, (15.0, 0.0), (30.0, 0.0)) == cands
+    assert sp.resume_first(cands, (15.0, 0.0), None) == cands
+    # a coverage goal near the old frontier is not the frontier
+    cov = [(0.0, 12.0, 'frontier'), (30.0, 0.5, 'coverage')]
+    assert sp.resume_first(cov, (15.0, 0.0), (30.0, 0.0)) == cov
+
+
+# ------------------------------------------------------------------ failed goals: growing cooldown, then dropped
+def test_failure_book_backs_off_and_drops_a_place_that_keeps_failing():
+    import math as _m
+    fb = sp.FailureBook(base_sec=90.0, factor=3.0, max_attempts=3, radius=1.5, block_radius=1.0)
+    hill = (33.25, 8.85)
+    assert fb.mark(hill, 100.0) == 90.0
+    assert fb.blocked(hill, 150.0) and not fb.blocked(hill, 191.0)
+    # neighbouring frontiers refused in the same planning round count once
+    assert fb.mark((32.45, 8.95), 101.0) == 90.0
+    assert fb.mark((33.95, 9.75), 101.5) == 90.0
+    # the same hilltop fails again later: 270 s, then dropped for good
+    assert fb.mark((32.75, 8.25), 300.0) == 270.0
+    assert fb.retryable(301.0)
+    assert _m.isinf(fb.mark(hill, 700.0))
+    assert fb.blocked(hill, 1e6)
+    # a reset (nothing else left) gives cooling-down goals another try, but not dropped places
+    far = (46.5, 0.3)
+    fb.mark(far, 710.0)
+    fb.reset()
+    assert not fb.blocked(far, 711.0) and fb.blocked(hill, 711.0)
+    assert not fb.retryable(711.0)
+    # a different place starts from the base cooldown
+    assert fb.mark((20.0, -10.0), 720.0) == 90.0
+
+
+def test_frontier_candidates_splits_360_open_ring_and_skips_close_speckle():
+    """Regression for 2026-12-06 hill startup early exit (`survey_20261206_232054_2a22`):
+    At the open hill trailhead `(43.0, -13.0, yaw=-3.0)`, the 3.8 m 3D lidar disc forms ONE 165-cell
+    360-deg frontier ring whose geometric centroid sits right on top of the robot, and a single unknown
+    speckle at `(42.68, -11.77)` (`dist = 1.27 m < frontier_min_dist_m = 1.5 m`) won `best_pt` and threw
+    away the entire ring, ending the mission in 4.0 s (`result: area covered`).
+    Sub-clustering the ring and filtering cells before picking `best_pt` must offer directional frontiers
+    around the ring and pick the west road ahead (`x < 40.5`)."""
+    area = [-39.0, 48.0, -16.5, 16.5]
+    res = 0.15
+    g = sp.Grid(-6.90, -35.85, res, np.full((306, 666), -1, dtype=np.int16))
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * res
+    Y = g.origin_y + (yy + 0.5) * res
+    rx, ry, yaw = 43.0, -13.0, -3.0
+    g.data[(X - rx) ** 2 + (Y - ry) ** 2 <= 3.8 ** 2] = 0
+    # Steep south embankment beyond y = -15.6 and inner unknown speckle 1.27 m from robot
+    g.data[(Y <= -15.6) & ((X - rx) ** 2 + (Y - ry) ** 2 <= 4.2 ** 2)] = 100
+    scx, scy = g.cell(42.68, -11.77)
+    g.data[scy, scx] = -1
+
+    cfg = dict(CFG, frontier_min_dist_m=1.5, frontier_split_m=3.0, frontier_min_unheard_m2=4.0,
+               frontier_heading_penalty_m=3.5, cover_radius_m=7.0)
+    cov = sp.CoverageMap(area, 0.5)
+    cov.update(g, cfg['lethal_cost'])
+    cov.mark_heard((rx, ry), cfg['cover_radius_m'])
+
+    cands = sp.frontier_candidates((rx, ry), yaw, area, g, [], cfg, coverage=cov, useful_radius=cfg['cover_radius_m'])
+    assert len(cands) >= 3, f'expected multiple directional frontiers around open ring, got {cands}'
+    best_xy = cands[0][1]
+    assert best_xy[0] < 40.5 and abs(best_xy[1] - ry) < 2.5, f'expected west road frontier first, got {best_xy}'
+
+
+def test_next_home_waypoints_retraces_switchback_hairpin_when_cliff_blocks_shortcut():
+    """On a switchback mountain (`hill`), finishing on the upper east ridge `(25, 12)` above `home = (43, -13)`
+    has `d_home = 30.8 m`, while a lethal cliff (`y in [-4, 4]`) blocks every straight-line shortcut and driving
+    west around the hairpin (`x = -35`) temporarily increases Euclidean distance to ~80 m.
+    Chronological trail-retrace breadcrumbs in `next_home_waypoints` must walk monotonically back around the
+    hairpin to `home` without ever crossing the cliff."""
+    g = sp.Grid(-45.0, -22.0, 0.25, np.full((176, 388), -1, dtype=np.int16))
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+
+    # Lower road (y in [-15, -10]), west hairpin (x in [-37, -32]), upper road (y in [9, 14]), lethal cliff between
+    g.data[(X >= -37.0) & (X <= 46.0) & (Y >= -15.0) & (Y <= -10.0)] = 0
+    g.data[(X >= -37.0) & (X <= -32.0) & (Y >= -15.0) & (Y <= 14.0)] = 0
+    g.data[(X >= -37.0) & (X <= 30.0) & (Y >= 9.0) & (Y <= 14.0)] = 0
+    g.data[(X >= -31.5) & (X <= 46.0) & (Y >= -9.5) & (Y <= 8.5)] = 100
+
+    home = (43.0, -13.0)
+    breadcrumbs = [
+        (43.0, -13.0), (28.0, -12.5), (12.0, -12.5), (-5.0, -12.5), (-22.0, -12.5),
+        (-34.5, -11.5), (-34.5, 0.0), (-34.5, 11.5),
+        (-20.0, 11.5), (-4.0, 11.5), (11.0, 11.5), (25.0, 11.5),
+    ]
+    rx, ry = 25.0, 11.5
+    cfg = dict(CFG, max_unknown_path_m=1.2)
+    failed = []
+    pl = sp.GridPlanner(g, cfg['clearance_m'], cfg['lethal_cost'], allow_unknown=True)
+
+    for _stage in range(20):
+        if math.hypot(rx - home[0], ry - home[1]) <= 1.0:
+            break
+        cands = sp.next_home_waypoints((rx, ry), home, breadcrumbs, g, cfg, failed=failed)
+        chosen = None
+        for cand in cands[:14]:
+            L, pts = pl.plan_path((rx, ry), cand)
+            if L is None or sp.path_crosses_lethal(pts, g, cfg['lethal_cost']) or sp.path_unknown_run_m(pts, g) > 1.2:
+                continue
+            chosen = cand
+            break
+        assert chosen is not None, f'switchback homing stuck at ({rx:.2f}, {ry:.2f}); cands={cands[:8]}'
+        rx, ry = chosen
+
+    assert math.hypot(rx - home[0], ry - home[1]) <= 1.0, f'ended at ({rx:.2f}, {ry:.2f}) instead of {home}'
+
+
+def test_unstick_escape_plan_backs_clear_when_front_bumper_is_against_tree():
+    """Regression for 2026-12-07 forest run (`survey_20261207_024102_79b2`):
+    Stopped at `(44.00, -0.50, yaw=-1.131)` with a tree cluster right in front (`(44.15..44.45, -0.55..-0.95)`)
+    and open `cost = 0` ground behind (`NNW`), Nav2's `BackUp` aborted at `cycle_count = 0` because the front-left
+    corner touched a lethal cell. `unstick_escape_plan` checks only the leading bumper, rejects forward motion,
+    and chooses a 0.45 m reverse escape into `cost = 0` open ground (while refusing to back out of the geofence
+    or into unknown/lethal obstacles behind)."""
+    g = sp.Grid(40.0, -5.0, 0.10, np.zeros((100, 100), dtype=np.int16))
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+    # Tree cluster right off the front-left bumper at (44.00, -0.50, yaw=-1.131)
+    g.data[((X - 44.25) ** 2 + (Y - (-0.65)) ** 2) <= 0.22 ** 2] = 100
+    g.data[(((X - 44.25) ** 2 + (Y - (-0.65)) ** 2) > 0.22 ** 2)
+           & (((X - 44.25) ** 2 + (Y - (-0.65)) ** 2) <= 0.35 ** 2)] = 55
+
+    pose = (44.00, -0.50, 2.76, -1.131)
+    area = [18.0, 48.5, -15.0, 15.0]
+    plan = sp.unstick_escape_plan(pose, g, area=area, target_xy=(42.96, 0.88))
+    assert plan is not None and plan['vx'] < 0.0 and plan['dist_m'] >= 0.40
+    assert g.cost(*plan['end_xy']) == 0
+
+    # If a second tree ALSO blocks directly behind while forward is blocked, returns None instead of colliding
+    g_boxed = sp.Grid(g.origin_x, g.origin_y, g.resolution, g.data.copy())
+    g_boxed.data[((X - 43.80) ** 2 + (Y - (-0.15)) ** 2) <= 0.30 ** 2] = 100
+    assert sp.unstick_escape_plan(pose, g_boxed, area=area) is None

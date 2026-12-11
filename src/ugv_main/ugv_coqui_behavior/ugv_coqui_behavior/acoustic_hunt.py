@@ -27,33 +27,83 @@ def _bearing(d):
 def _xy(o):
     return float(o[0]), float(o[1])
 
-
+"""Could bearing `obs` be the frog that was heard on bearing `anchor` (both (t, o, d, loudness))?
+    From the same place: same direction and loudness. 
+    From another place: the two bearings must cross in front of both
+    places, at a distance each call's loudness agrees with.
+    Returns True if the two calls are compatible, False if they are definitely not the same frog.
+    Inputs are in the map frame, and cfg is the survey_planning config dictionary.
+    obs and anchor are bearings with the same shape: (t, origin, direction, loudness).
+    """
 def same_caller(obs, anchor, cfg):
-    """Could bearing `obs` be the frog that was heard on bearing `anchor` (both (t, o, d, loudness))?
-    From the same place: same direction and loudness. From another place: the two bearings must cross in front of both
-    places, at a distance each call's loudness agrees with."""
     o, d, loud = obs[1], obs[2], float(obs[3])
     a_o, a_d, a_loud = anchor[1], anchor[2], float(anchor[3])
+
+    #allowed loudness mismatch, dB
     spread = float(cfg.get('loudness_spread_db', 5.0))
+
+    #allowed direction mismatch, rad
     tol = math.radians(float(cfg['anchor_tol_deg']))
+
+    #angle between the two bearings, rad
     d_b = abs(sp.wrap(_bearing(d) - _bearing(a_d)))
+
+    #distance between the two origins(listening spots), meters
     sep = math.hypot(float(o[0]) - float(a_o[0]), float(o[1]) - float(a_o[1]))
+
+
+    ###both heard from the same spot=========================================================================================
     if sep < 0.3:
         return d_b <= tol and abs(loud - a_loud) <= spread
+    ###========================================================================================================================
+
+
+
+
+    ###different spots, but the rays don't cross usefully=========================================================================================
+    
+    # x is the crossing point of the two bearings, or None if they are parallel
     x = sp._intersect2d(np.asarray(a_o, float), np.asarray(a_d, float), np.asarray(o, float), np.asarray(d, float))
+    
     if x is None or np.linalg.norm(x - np.asarray(a_o[:2], float)) > float(cfg['max_range_m']):
         # (nearly) parallel bearings cross too far away to tell: the frog is far, so it must sound the same
         return d_b <= tol and abs(loud - a_loud) <= spread
+
+    ###========================================================================================================================================
+
+
+
+
+    ###the lines cross behind a listener====================================================================================
+
+    # vectors from each listener to the crossing point
     va, vo = x - np.asarray(a_o[:2], float), x - np.asarray(o[:2], float)
+
+    # dot product ≤ 0 → crossing is behind that listener
     if float(va @ np.asarray(a_d[:2], float)) <= 0 or float(vo @ np.asarray(d[:2], float)) <= 0:
+
         # they diverge: the same frog only if they are parallel within the bearing noise (a step straight towards it)
         return d_b <= 2.0 * math.radians(float(cfg['ray_inlier_deg'])) and abs(loud - a_loud) <= spread
-    ra, ro = float(np.linalg.norm(va)), float(np.linalg.norm(vo))
+    
+    ###===================================================================================================================
+
+
+
+    ###a real crossing in front of both listeners==========================================================================================
+
+    #distance from each listener to the crossing
+    ra, ro = float(np.linalg.norm(va)), float(np.linalg.norm(vo)) 
+
+    #crossing practically on top of the robot → not trusted
     if min(ra, ro) < float(cfg.get('min_fix_range_m', 0.6)):
         return False
+
+    #work out how loud the frog is at 1 m, from each side
     sa, so = sp.source_level_db(a_loud, ra), sp.source_level_db(loud, ro)
     return abs(sa - so) <= spread and \
         abs(0.5 * (sa + so) - float(cfg.get('loudness_ref_db', 0.0))) <= float(cfg.get('loudness_gate_db', 10.0))
+
+    ###===========================================================================================================================
 
 
 class HuntTracker:

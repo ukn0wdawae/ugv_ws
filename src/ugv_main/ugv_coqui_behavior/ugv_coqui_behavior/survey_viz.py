@@ -1,9 +1,8 @@
 """What the Coqui survey shows in RViz, free of ROS so it can be tested offline (test/test_survey_viz.py).
 
 coqui_survey_node.build_scene() turns these into visualization_msgs markers:
-  hud_text()        the status lines that ride above the robot (what the mission does, frogs, stations, clock)
+  hud_text()        the status lines that ride above the robot (what the mission does, frogs, coverage, clock)
   ray_segments()    the hunt's acoustic bearings as line segments (agreeing / rejected / before the first fix)
-  station_status()  listening stations: covered, open or unreachable
   TerrainHeights    height of the measured terrain under a point, to lay paths and markers on it
 Like survey_planning, this only uses what the robot itself knows: its poses, the bearings it heard, its own
 estimates and records.
@@ -29,15 +28,14 @@ def mmss(seconds):
     return f'{h}:{m:02d}:{sec:02d}' if h else f'{m:02d}:{sec:02d}'
 
 
-def hud_text(state, info, frogs_found, mission_s, stations_covered, stations_total):
+def hud_text(state, info, frogs_found, mission_s, heard_pct=None):
     """Status for the HUD above the robot: at most 3 lines of at most HUD_LINE_CHARS plain ASCII characters,
     what the mission is doing now (1-2 lines, from the state and the info passed to set_state) and a summary
-    'frogs recorded: 2   stations 7/23   05:31'. Missing or malformed info keys are left out."""
+    'frogs recorded: 2   heard 64%   05:31' (heard_pct: share of the drivable ground seen so far that has been
+    in earshot; left out when None). Missing or malformed info keys are left out."""
     info = info if isinstance(info, dict) else {}
     head, detail = _headline(str(state or '?'), info, frogs_found)
-    summary = f'frogs recorded: {_int(frogs_found)}'
-    if _int(stations_total) > 0:
-        summary += f'   stations {_int(stations_covered)}/{_int(stations_total)}'
+    summary = f'frogs recorded: {_int(frogs_found)}' + _num(heard_pct, '.0f', '   heard ', '%')
     summary += '   ' + mmss(mission_s)
     return [_clean(line) for line in (head, detail, summary) if line]
 
@@ -48,19 +46,20 @@ def _headline(state, info, frogs_found):
     if state == 'WAIT_FOR_NAV2':
         return 'WAIT_FOR_NAV2: waiting for Nav2, costmap and TF', ''
     if state == 'START':
-        return ('START' + _num(g('stations_to_cover'), '.0f', ': ', ' stations to cover') + _xy(g('home'), ' from '),
-                '')
+        return ('START' + _num(g('area_m2'), '.0f', ': ', ' m2 to cover') + _xy(g('home'), ' from '),
+                'driving over all drivable ground, listening')
     if state == 'LISTEN':
         return 'LISTEN' + _num(g('listen_s'), '.0f', ' ', ' s') + _xy(g('at'), ' at '), ''
     if state == 'EXPLORE':
-        kind = 'frontier' if g('mode') == 'frontier' else 'station'
-        return f'EXPLORE -> {kind}' + _xy(g('goal'), ' ') + _num(g('path_m'), '.1f', ', path ', ' m'), ''
+        kind = 'frontier' if g('mode') == 'frontier' else 'unheard ground'
+        return (f'EXPLORE -> {kind}' + _xy(g('goal'), ' ') + _num(g('path_m'), '.1f', ', path ', ' m'),
+                'into new ground' if g('mode') == 'frontier' else 'bringing mapped ground into earshot')
     if state == 'RECOVER':
         return ('RECOVER' + _txt(g('reason'), ': ') + _num(g('candidates'), '.0f', ' (', ' candidates)'),
                 'clearing the costmaps, then planning again')
     if state == 'UNSTICK':
-        return ('UNSTICK' + _num(g('fails'), '.0f', ': ', ' failed goals') + _xy(g('at'), ' at '),
-                'driving back to a place reached before')
+        return ('UNSTICK' + _num(g('fails'), '.0f', ': ', ' failed goals') + _txt(g('reason'), ': ')
+                + _xy(g('at'), ' at '), 'driving back to a place reached before')
     if state == 'SLOPE_DESCENT':
         mode = _txt(g('direction'), ', ')
         return ('SLOPE_DESCENT' + _num(g('tilt_deg'), '.0f', ' (', ' deg') + mode + (')' if g('tilt_deg') is not None else ''),
@@ -76,8 +75,11 @@ def _headline(state, info, frogs_found):
                  + _num(g('parallax_deg'), '.0f', ', parallax ', ' deg'))
         return head, 'estimate' + _num(g('unc_m'), '.2f', ' +/-', ' m') + _xy(g('est'), ' at ', 3)
     if state == 'VANTAGE':
-        if g('step') == 'staging':
-            return 'VANTAGE staging' + _xy(g('goal'), ' -> '), 'getting close so the sensors map the spot first'
+        if g('step') == 'approach':
+            return ('VANTAGE approach' + _xy(g('goal'), ' -> ') + _num(g('path_m'), '.1f', ', path ', ' m'),
+                    'getting close so the sensors map the ground around the frog')
+        if g('step') == 'alt_side':
+            return 'VANTAGE other side' + _xy(g('goal'), ' -> '), 'frog heard here but hidden: stepping around'
         if g('attempt') is not None:
             los = g('line_of_sight')
             return ('VANTAGE try' + _num(g('attempt'), '.0f', ' ') + _xy(g('goal'), ' -> ')
@@ -171,29 +173,6 @@ def ray_segments(obs, inlier_mask, estimate, default_len=8.0, max_len=25.0):
         else:
             kind = 'inlier' if inlier_mask[i] else 'outlier'
         out.append((tuple(float(v) for v in o), tuple(float(v) for v in end), kind))
-    return out
-
-
-# ------------------------------------------------------------------------------------ stations
-def station_status(cells, listened, cover_radius, failed, failed_radius,
-                   moving_listened=None, moving_cover_radius=0.0, impassable=None):
-    """Listening stations as the RViz view shows them: [(x, y, status)] in the order of `cells`.
-    'covered'      the robot has listened within cover_radius (or passed within moving_cover_radius)
-    'unreachable'  not covered, and mapped impassable (cliff/boulder) or a Nav2 goal within failed_radius failed
-    'open'         still to visit"""
-    out = []
-    for c in cells:
-        x, y = float(c[0]), float(c[1])
-        if any(math.hypot(x - p[0], y - p[1]) < cover_radius for p in listened) or (
-            moving_listened and moving_cover_radius > 0.0
-            and any(math.hypot(x - p[0], y - p[1]) < moving_cover_radius for p in moving_listened)
-        ):
-            status = 'covered'
-        elif (impassable and c in impassable) or any(math.hypot(x - f[0], y - f[1]) < failed_radius for f in failed):
-            status = 'unreachable'
-        else:
-            status = 'open'
-        out.append((x, y, status))
     return out
 
 

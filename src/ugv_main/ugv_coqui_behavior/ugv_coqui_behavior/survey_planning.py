@@ -320,72 +320,241 @@ def classify_frog_height(frog_z, frog_ground_z, robot_z, elevated_threshold):
     return 'ground'
 
 
-# --------------------------------------------------------------------------- listening stations
-def coverage_cells(area, spacing):
-    """Centres of a regular grid over the survey area [xmin, xmax, ymin, ymax]."""
-    xmin, xmax, ymin, ymax = area
-    xs = np.arange(xmin + spacing / 2, xmax, spacing)
-    ys = np.arange(ymin + spacing / 2, ymax, spacing)
-    return [(float(x), float(y)) for x in xs for y in ys]
+# ------------------------------------------------------------------ coverage of the drivable ground
+class CoverageMap:
+    """The survey area as the robot knows it: a coarse grid (`res`, 0.5 m) in the map frame that remembers what the
+    rolling costmap forgets.
 
+      state  UNKNOWN until the costmap has seen the patch, then DRIVABLE (enough of it drivable) or BLOCKED (seen, and
+             nothing drivable in it); the latest look wins
+      heard  the robot listened standing within cover_radius_m of it, or drove past within moving_cover_radius_m
 
-def is_cell_covered(cell_xy, listened, cover_radius, moving_listened=None, moving_cover_radius=None):
-    """True if `cell_xy` has been covered by a stationary listening stop (within `cover_radius`)
-    or a close moving pass (within `moving_cover_radius`)."""
-    cx, cy = cell_xy
-    if any(math.hypot(cx - p[0], cy - p[1]) < cover_radius for p in listened):
-        return True
-    if moving_listened and moving_cover_radius and moving_cover_radius > 0.0:
-        if any(math.hypot(cx - p[0], cy - p[1]) < moving_cover_radius for p in moving_listened):
-            return True
-    return False
+    There are no stations: the survey is done when every drivable patch the robot can reach has been heard. Patches it
+    has not seen are no goal in themselves (frontiers lead the robot to see them), and patches it cannot reach are
+    retried after a cooldown and then left out (`unreachable_until`)."""
+    UNKNOWN, DRIVABLE, BLOCKED = 0, 1, 2
 
+    def __init__(self, area, res=0.5):
+        self.x0, self.x1, self.y0, self.y1 = (float(v) for v in area)
+        self.res = float(res)
+        self.nx = max(1, int(math.ceil((self.x1 - self.x0) / self.res)))
+        self.ny = max(1, int(math.ceil((self.y1 - self.y0) / self.res)))
+        self.state = np.zeros((self.ny, self.nx), np.int8)
+        self.heard = np.zeros((self.ny, self.nx), bool)
+        self.unreachable_until = np.full((self.ny, self.nx), -np.inf)
+        self.X = self.x0 + (np.arange(self.nx) + 0.5)[None, :] * self.res * np.ones((self.ny, 1))
+        self.Y = self.y0 + (np.arange(self.ny) + 0.5)[:, None] * self.res * np.ones((1, self.nx))
 
-def is_station_impassable(cell_xy, grid, cfg):
-    """True when `cell_xy` and its full `snap_search_m` neighbourhood have been observed (no unknown
-    cells left) and contain no free drivable spot (e.g. a station sitting on a steep mountain cliff)."""
-    if grid is None or not grid.inside(*cell_xy):
-        return False
-    search_r = float(cfg['snap_search_m'])
-    if grid.has_unknown_disc(cell_xy[0], cell_xy[1], search_r):
-        return False
-    return grid.nearest_free(
-        cell_xy[0], cell_xy[1], cfg['clearance_m'], cfg['lethal_cost'], search_r, allow_unknown=False
-    ) is None
+    def cell(self, x, y):
+        return int(math.floor((x - self.x0) / self.res)), int(math.floor((y - self.y0) / self.res))
 
+    def center(self, ix, iy):
+        return self.x0 + (ix + 0.5) * self.res, self.y0 + (iy + 0.5) * self.res
 
-def station_candidates(robot_xy, cells, listened, cover_radius, failed, grid, cfg,
-                       known=None, moving_listened=None, moving_cover_radius=None, impassable=None):
-    """Uncovered coverage cells, snapped to a free spot, nearest first.
-    listened:   positions where the robot has already listened (stations, hunt steps).
-    failed:     goals Nav2 could not reach (skipped within failed_radius).
-    known:      recorded frogs to keep clear of (frog_keepout_m).
-    impassable: set of station cells already mapped as completely surrounded by steep/lethal terrain."""
-    keepout = float(cfg.get('frog_keepout_m', 0.9))
-    out = []
-    for c in cells:
-        if impassable and c in impassable:
-            continue
-        if is_cell_covered(c, listened, cover_radius, moving_listened, moving_cover_radius):
-            continue
-        goal = c
-        if grid is not None and grid.inside(*c):
-            # When the station cell itself has been seen (cost >= 0) and is blocked (e.g. steep red slope
-            # or bush), snap ONLY to seen-free ground so it never snaps uphill into unseen (-1) cliff space.
-            seen_cell = grid.cost(*c) >= 0
-            goal = grid.nearest_free(
-                c[0], c[1], cfg['clearance_m'], cfg['lethal_cost'], cfg['snap_search_m'],
-                allow_unknown=not seen_cell,
-            )
-            if goal is None:
+    def update(self, grid, lethal, min_free_share=0.3, seen_share=0.8):
+        """Fold one costmap snapshot in. A patch with at least `min_free_share` of its costmap cells known drivable
+        (0 <= cost < lethal) is DRIVABLE; one at least `seen_share` known with less drivable than that is BLOCKED.
+        Patches the costmap does not see (enough of) keep their state."""
+        if grid is None:
+            return
+        res = grid.resolution
+        c0 = max(0, int(math.ceil((self.x0 - grid.origin_x) / res - 0.5)))
+        c1 = min(grid.width, int(math.floor((self.x1 - grid.origin_x) / res - 0.5)) + 1)
+        r0 = max(0, int(math.ceil((self.y0 - grid.origin_y) / res - 0.5)))
+        r1 = min(grid.height, int(math.floor((self.y1 - grid.origin_y) / res - 0.5)) + 1)
+        if c0 >= c1 or r0 >= r1:
+            return
+        sub = grid.data[r0:r1, c0:c1]
+        xs = grid.origin_x + (np.arange(c0, c1) + 0.5) * res
+        ys = grid.origin_y + (np.arange(r0, r1) + 0.5) * res
+        ix = np.clip(np.floor((xs - self.x0) / self.res).astype(np.int64), 0, self.nx - 1)
+        iy = np.clip(np.floor((ys - self.y0) / self.res).astype(np.int64), 0, self.ny - 1)
+        flat = (iy[:, None] * self.nx + ix[None, :]).ravel()
+        n = self.nx * self.ny
+        total = np.bincount(flat, minlength=n)
+        known = np.bincount(flat, weights=(sub >= 0).ravel().astype(float), minlength=n)
+        free = np.bincount(flat, weights=((sub >= 0) & (sub < int(lethal))).ravel().astype(float), minlength=n)
+        st = self.state.ravel()
+        drivable = (total > 0) & (free >= min_free_share * total)
+        blocked = (total > 0) & ~drivable & (known >= seen_share * total)
+        st[drivable] = self.DRIVABLE
+        st[blocked] = self.BLOCKED
+        self.state = st.reshape(self.ny, self.nx)
+
+    def mark_heard(self, xy, radius):
+        """Everything within `radius` of a place the robot listened from has been heard."""
+        x, y, r = float(xy[0]), float(xy[1]), float(radius)
+        ix0, iy0 = self.cell(x - r, y - r)
+        ix1, iy1 = self.cell(x + r, y + r)
+        ix0, iy0 = max(ix0, 0), max(iy0, 0)
+        ix1, iy1 = min(ix1, self.nx - 1), min(iy1, self.ny - 1)
+        if ix0 > ix1 or iy0 > iy1:
+            return
+        X = self.X[iy0:iy1 + 1, ix0:ix1 + 1]
+        Y = self.Y[iy0:iy1 + 1, ix0:ix1 + 1]
+        self.heard[iy0:iy1 + 1, ix0:ix1 + 1] |= (X - x) ** 2 + (Y - y) ** 2 <= r * r
+
+    def mark_unreachable(self, xy, radius, until):
+        """Drivable patches near a goal Nav2 could not reach are left out until `until` (then tried again)."""
+        x, y, r = float(xy[0]), float(xy[1]), float(radius)
+        m = (self.X - x) ** 2 + (self.Y - y) ** 2 <= r * r
+        self.unreachable_until[m] = np.maximum(self.unreachable_until[m], float(until))
+
+    def clear_unreachable(self):
+        self.unreachable_until.fill(-np.inf)
+
+    def open_mask(self, now):
+        """Drivable patches not heard yet that are not waiting out an unreachable cooldown."""
+        return (self.state == self.DRIVABLE) & ~self.heard & (self.unreachable_until <= float(now))
+
+    def any_unreachable(self, now):
+        return bool(np.any((self.state == self.DRIVABLE) & ~self.heard & (self.unreachable_until > float(now))))
+
+    def unheard_near(self, xy, radius):
+        """True when ground within `radius` of xy that is not known blocked has not been heard yet (exploring there
+        can still add to the survey)."""
+        x, y, r = float(xy[0]), float(xy[1]), float(radius)
+        m = ((self.X - x) ** 2 + (self.Y - y) ** 2 <= r * r) & (self.state != self.BLOCKED) & ~self.heard
+        return bool(m.any())
+
+    def unheard_area_near(self, xy, radius):
+        """m2 of ground within `radius` of xy that is not known blocked and has not been heard yet."""
+        x, y, r = float(xy[0]), float(xy[1]), float(radius)
+        ix0, iy0 = self.cell(x - r, y - r)
+        ix1, iy1 = self.cell(x + r, y + r)
+        ix0, iy0 = max(ix0, 0), max(iy0, 0)
+        ix1, iy1 = min(ix1, self.nx - 1), min(iy1, self.ny - 1)
+        if ix0 > ix1 or iy0 > iy1:
+            return 0.0
+        sl = (slice(iy0, iy1 + 1), slice(ix0, ix1 + 1))
+        m = (((self.X[sl] - x) ** 2 + (self.Y[sl] - y) ** 2 <= r * r) & (self.state[sl] != self.BLOCKED)
+             & ~self.heard[sl])
+        return float(m.sum()) * self.res * self.res
+
+    def stats(self):
+        """(drivable m2, heard drivable m2)."""
+        d = self.state == self.DRIVABLE
+        a = self.res * self.res
+        return float(d.sum()) * a, float((d & self.heard).sum()) * a
+
+    def heard_pct(self):
+        d, h = self.stats()
+        return 0.0 if d <= 0 else 100.0 * h / d
+
+    def clusters(self, now, min_cells=2):
+        """Connected (8-neighbour) groups of open patches (open_mask), as lists of (ix, iy)."""
+        open_ = self.open_mask(now)
+        seen = np.zeros_like(open_)
+        out = []
+        for iy0, ix0 in zip(*np.nonzero(open_)):
+            if seen[iy0, ix0]:
                 continue
-        if in_frog_keepout(goal, known, keepout):
+            seen[iy0, ix0] = True
+            comp, q = [], collections.deque([(int(ix0), int(iy0))])
+            while q:
+                ix, iy = q.popleft()
+                comp.append((ix, iy))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        jx, jy = ix + dx, iy + dy
+                        if 0 <= jx < self.nx and 0 <= jy < self.ny and open_[jy, jx] and not seen[jy, jx]:
+                            seen[jy, jx] = True
+                            q.append((jx, jy))
+            if len(comp) >= min_cells:
+                out.append(comp)
+        return out
+
+    def patches(self, now):
+        """RViz: drivable patches [(x, y, 'heard' | 'open' | 'unreachable')]."""
+        out = []
+        drv = self.state == self.DRIVABLE
+        for iy, ix in zip(*np.nonzero(drv)):
+            if self.heard[iy, ix]:
+                status = 'heard'
+            elif self.unreachable_until[iy, ix] > now:
+                status = 'unreachable'
+            else:
+                status = 'open'
+            out.append((float(self.X[iy, ix]), float(self.Y[iy, ix]), status))
+        return out
+
+
+def _trail_stage_toward(rx, ry, tx, ty, breadcrumbs, grid, clearance, lethal, keepout_known=None, keepout_r=0.0):
+    """Farthest known-free in-window breadcrumb stepping along `breadcrumbs` from `(rx, ry)` toward `(tx, ty)`."""
+    if not breadcrumbs or len(breadcrumbs) < 2:
+        return None
+    i_cur = min(range(len(breadcrumbs)),
+                key=lambda i: math.hypot(float(breadcrumbs[i][0]) - rx, float(breadcrumbs[i][1]) - ry))
+    i_tgt = min(range(len(breadcrumbs)),
+                key=lambda i: math.hypot(float(breadcrumbs[i][0]) - tx, float(breadcrumbs[i][1]) - ty))
+    if i_cur == i_tgt:
+        return None
+    indices = range(i_tgt, i_cur, 1 if i_tgt < i_cur else -1)
+    for i in indices:
+        bx, by = float(breadcrumbs[i][0]), float(breadcrumbs[i][1])
+        if math.hypot(bx - rx, by - ry) < 2.0:
             continue
-        if any(math.hypot(goal[0] - f[0], goal[1] - f[1]) < cfg['failed_radius_m'] for f in failed):
+        if grid is None:
+            pt = (bx, by)
+        elif grid.inside(bx, by):
+            pt = grid.nearest_free(bx, by, clearance, lethal, 2.0, allow_unknown=False)
+        else:
             continue
-        out.append((math.hypot(goal[0] - robot_xy[0], goal[1] - robot_xy[1]), goal, c))
+        if pt is not None and not in_frog_keepout(pt, keepout_known, keepout_r):
+            return pt
+    return None
+
+
+def coverage_goals(robot_xy, robot_yaw, cov, grid, now, cfg, known=None, per_cluster=1, breadcrumbs=None):
+    """Goals that bring unheard drivable ground into earshot, best first: [(score, (x, y), n_patches)].
+
+    For every connected group of open patches (CoverageMap.clusters) the goal is its patch nearest to the robot,
+    put on ground the costmap shows free (never on unseen ground). A group outside the rolling costmap gets a goal on
+    the window edge toward it (plus a trail-breadcrumb stage when `breadcrumbs` is given so switchback cliffs do not
+    strand distant patches). Score: distance + heading change - a bonus for bigger groups."""
+    if cov is None:
+        return []
+    rx, ry = float(robot_xy[0]), float(robot_xy[1])
+    clearance, lethal = float(cfg['clearance_m']), int(cfg['lethal_cost'])
+    head_w = float(cfg.get('frontier_heading_penalty_m', 2.0))
+    size_w = float(cfg.get('coverage_size_weight_m', 0.3))
+    keepout = float(cfg.get('frog_keepout_m', 0.9))
+    snap_r = float(cfg.get('coverage_snap_m', 1.0))
+    out = []
+    for comp in cov.clusters(now, int(cfg.get('coverage_min_patches', 2))):
+        pts = sorted((cov.center(ix, iy) for ix, iy in comp), key=lambda c: (c[0] - rx) ** 2 + (c[1] - ry) ** 2)
+        area = len(comp) * cov.res * cov.res
+        added = 0
+        staged_bc = False
+        for cx, cy in pts[:8]:
+            goal = None
+            outside_win = grid is not None and not grid.inside(cx, cy)
+            if grid is None:
+                goal = (cx, cy)
+            elif not outside_win:
+                goal = grid.nearest_free(cx, cy, clearance, lethal, snap_r, allow_unknown=False)
+            else:   # beyond the rolling window: aim for its edge toward the patch
+                d = math.hypot(cx - rx, cy - ry)
+                step = min(d, 0.4 * min(grid.width, grid.height) * grid.resolution)
+                gx, gy = rx + (cx - rx) * step / max(d, 1e-6), ry + (cy - ry) * step / max(d, 1e-6)
+                goal = grid.nearest_free(gx, gy, clearance, lethal, 3.0, allow_unknown=False)
+            if goal is not None and not in_frog_keepout(goal, known, keepout):
+                dist = math.hypot(goal[0] - rx, goal[1] - ry)
+                heading = abs(wrap(math.atan2(goal[1] - ry, goal[0] - rx) - float(robot_yaw))) / math.pi
+                out.append((dist + head_w * heading - size_w * min(area, 10.0), (float(goal[0]), float(goal[1])), len(comp)))
+                added += 1
+            if (outside_win or math.hypot(cx - rx, cy - ry) > 18.0) and breadcrumbs and not staged_bc:
+                bc_pt = _trail_stage_toward(rx, ry, cx, cy, breadcrumbs, grid, clearance, lethal, known, keepout)
+                if bc_pt is not None and (goal is None or math.hypot(bc_pt[0] - goal[0], bc_pt[1] - goal[1]) > 2.0):
+                    staged_bc = True
+                    d_full = math.hypot(cx - rx, cy - ry)
+                    heading = abs(wrap(math.atan2(bc_pt[1] - ry, bc_pt[0] - rx) - float(robot_yaw))) / math.pi
+                    out.append((d_full + 2.0 + head_w * heading - size_w * min(area, 10.0),
+                                (float(bc_pt[0]), float(bc_pt[1])), len(comp)))
+            if added >= per_cluster:
+                break
     out.sort(key=lambda t: t[0])
-    return [(g, c) for _, g, c in out]
+    return out
 
 
 # -------------------------------------------------------------------------- frontier exploration
@@ -405,14 +574,62 @@ def frontier_handoff(dist_goal, driven_m, age_s, still_unknown, cfg, dist_start=
     return driven_m >= float(cfg.get('frontier_commit_m', 2.5)) or age_s >= float(cfg.get('frontier_commit_sec', 8.0))
 
 
+def _split_frontier_cluster(comp, res, max_span_m, min_cells):
+    """Subdivide wide/looping frontier contours (e.g. a 360-deg lidar horizon ring in open hill/park terrain) into
+    contiguous ~`max_span_m` segments so a ring's centroid never lands on top of the robot inside the ring and long
+    frontiers offer directional candidates along their full perimeter."""
+    if max_span_m <= 0.0 or len(comp) <= max(min_cells * 2, 8):
+        return [comp]
+    xs = [p[0] for p in comp]
+    ys = [p[1] for p in comp]
+    if math.hypot(max(xs) - min(xs), max(ys) - min(ys)) * res <= max_span_m:
+        return [comp]
+    r2 = max(2.0, 0.65 * max_span_m / res) ** 2
+    rem = set(comp)
+    subs, leftovers = [], []
+    while rem:
+        cx = sum(p[0] for p in rem) / len(rem)
+        cy = sum(p[1] for p in rem) / len(rem)
+        seed = max(rem, key=lambda p: ((p[0] - cx) ** 2 + (p[1] - cy) ** 2, p[0], p[1]))
+        rem.remove(seed)
+        q = collections.deque([seed])
+        part = [seed]
+        while q:
+            ux, uy = q.popleft()
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    nb = (ux + dx, uy + dy)
+                    if nb in rem and (nb[0] - seed[0]) ** 2 + (nb[1] - seed[1]) ** 2 <= r2:
+                        rem.remove(nb)
+                        q.append(nb)
+                        part.append(nb)
+        if len(part) >= min_cells:
+            subs.append(part)
+        else:
+            leftovers.extend(part)
+    if not subs:
+        return [comp]
+    if leftovers:
+        centers = [(sum(p[0] for p in s) / len(s), sum(p[1] for p in s) / len(s)) for s in subs]
+        for pt in leftovers:
+            j = min(range(len(subs)), key=lambda i: (pt[0] - centers[i][0]) ** 2 + (pt[1] - centers[i][1]) ** 2)
+            subs[j].append(pt)
+    return subs
+
+
 def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=None,
-                        uncovered_xy=None, cover_radius=None, known=None, prev_goal=None):
+                        coverage=None, useful_radius=None, known=None, prev_goal=None, attractors=None):
     """Industry-standard frontier detection inside `area` [xmin, xmax, ymin, ymax]: clusters of
     known-free cells bordering unknown (-1) cells. Ranked lowest-cost first combining travel distance,
     cluster size (information gain), heading continuity (avoid oscillating), and optional Tier-1
     acoustic whisper rays [(origin_xy, bearing_rad, snr)] that pull exploration toward faint frogs.
-    When `uncovered_xy` and `cover_radius` are given, frontiers that are not near any remaining
-    uncovered survey cell (e.g. rolling-window/tree shadows in already-covered areas) are skipped.
+    With a CoverageMap `coverage` (and `useful_radius`), a frontier is worth driving to only for the ground not heard
+    yet within useful_radius of it: one with less than frontier_min_unheard_m2 (a tree shadow in ground already heard,
+    a sliver at the edge of a listening circle) is skipped, and frontiers that bring more unheard ground into earshot
+    score up to frontier_gain_weight_m better (full bonus from 30 m2).
+    `attractors`: places to pull exploration toward (frogs located but not photographed yet, whose surroundings
+    must be mapped before a camera viewpoint can be reached); frontiers within 6 m of one score
+    frontier_attract_bonus_m better.
     `prev_goal`: the frontier being driven to; frontiers near it get a bonus (frontier_commit_bonus_m) so a small
     change in the scores does not turn the robot around.
     Returns [(score, (x, y), cluster_size)]."""
@@ -457,6 +674,8 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
     f_lethal = min(lethal, int(cfg.get('frontier_max_cost', 55)))
     failed_r = float(cfg['failed_radius_m'])
 
+    split_m = float(cfg.get('frontier_split_m', 3.0))
+    frog_ko = float(cfg.get('frog_keepout_m', 0.9))
     clusters = []
     while fset:
         seed = fset.pop()
@@ -472,43 +691,53 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
                         q.append(nb)
                         comp.append(nb)
         if len(comp) >= min_cells:
-            clusters.append(comp)
+            clusters.extend(_split_frontier_cluster(comp, grid.resolution, split_m, min_cells))
 
     out = []
     rx, ry = float(robot_xy[0]), float(robot_xy[1])
     for comp in clusters:
         mx = grid.origin_x + (c0x + sum(p[0] for p in comp) / len(comp) + 0.5) * grid.resolution
         my = grid.origin_y + (c0y + sum(p[1] for p in comp) / len(comp) + 0.5) * grid.resolution
-        # pick the free, low-slope frontier cell closest to the centroid (fall back to nearest_free)
+        # pick the valid, free, low-slope frontier cell closest to the sub-cluster centroid (fall back to nearest_free)
         best_pt = None
         best_d2 = 1e18
         for px_i, py_i in comp:
             wx = grid.origin_x + (c0x + px_i + 0.5) * grid.resolution
             wy = grid.origin_y + (c0y + py_i + 0.5) * grid.resolution
+            if math.hypot(wx - rx, wy - ry) < min_dist:
+                continue
+            if in_frog_keepout((wx, wy), known, frog_ko):
+                continue
+            if any(math.hypot(wx - f[0], wy - f[1]) < failed_r for f in failed):
+                continue
             d2 = (wx - mx) ** 2 + (wy - my) ** 2
             if d2 < best_d2 and grid.is_free(wx, wy, f_clear, f_lethal, allow_unknown=False):
                 best_d2, best_pt = d2, (wx, wy)
         if best_pt is None:
-            best_pt = grid.nearest_free(mx, my, f_clear, f_lethal, max_search=1.0, allow_unknown=False)
-            if best_pt is None or grid.cost(*best_pt) < 0:
+            cand_pt = grid.nearest_free(mx, my, f_clear, f_lethal, max_search=1.0, allow_unknown=False)
+            if (cand_pt is None or grid.cost(*cand_pt) < 0
+                    or math.hypot(cand_pt[0] - rx, cand_pt[1] - ry) < min_dist
+                    or in_frog_keepout(cand_pt, known, frog_ko)
+                    or any(math.hypot(cand_pt[0] - f[0], cand_pt[1] - f[1]) < failed_r for f in failed)):
                 continue
+            best_pt = cand_pt
         gx, gy = best_pt
-        if in_frog_keepout((gx, gy), known, float(cfg.get('frog_keepout_m', 0.9))):
-            continue
-        if uncovered_xy is not None and cover_radius is not None:
-            if not any(math.hypot(gx - ux, gy - uy) <= cover_radius for ux, uy in uncovered_xy):
+        gain = None
+        if coverage is not None and useful_radius is not None:
+            gain = coverage.unheard_area_near((gx, gy), useful_radius)
+            if gain < float(cfg.get('frontier_min_unheard_m2', 4.0)):
                 continue
         dist = math.hypot(gx - rx, gy - ry)
-        if dist < min_dist:
-            continue
-        if any(math.hypot(gx - f[0], gy - f[1]) < failed_r for f in failed):
-            continue
         heading_err = abs(wrap(math.atan2(gy - ry, gx - rx) - float(robot_yaw))) / math.pi
         terrain_w = float(cfg.get('terrain_cost_weight', 0.08))
         near_cost = max(0, grid.cost(gx, gy), grid.max_cost_disc(gx, gy, f_clear))
         score = dist - size_w * min(len(comp), 40) + head_w * heading_err + terrain_w * near_cost
+        if gain is not None:
+            score -= float(cfg.get('frontier_gain_weight_m', 3.0)) * min(gain, 30.0) / 30.0
         if prev_goal is not None and math.hypot(gx - prev_goal[0], gy - prev_goal[1]) <= 3.0:
             score -= float(cfg.get('frontier_commit_bonus_m', 3.0))
+        if attractors and any(math.hypot(gx - ax, gy - ay) <= 6.0 for ax, ay in attractors):
+            score -= float(cfg.get('frontier_attract_bonus_m', 4.0))
         if weak_rays:
             for (ox, oy), br, _ in weak_rays:
                 vx, vy = gx - ox, gy - oy
@@ -530,6 +759,79 @@ def frontier_still_unknown(goal_xy, grid, radius_m=1.2):
     y0, y1 = max(cy - r, 0), min(cy + r + 1, grid.height)
     sub = grid.data[y0:y1, x0:x1]
     return bool(np.any(sub < 0))
+
+
+class FailureBook:
+    """Goals Nav2 could not plan to or reach, with a cooldown that grows each time the same place fails again.
+
+    Regression (2026-12-02 forest runs 4 and 5): frontiers on the edge of a steep hilltop failed as unreachable, came
+    back after a flat 90 s, and pulled the robot across the map (20-30 m trips, one 88 s detour) only to fail again;
+    after the last frog that was most of the ~300 s exploration tail.
+    The n-th failure near a place (within `radius`) waits base_sec * factor**(n-1): 90 s, 270 s, ... and after
+    `max_attempts` failures the place is dropped for the rest of the mission. Failures marked within
+    `same_round_sec` of an earlier one nearby (several neighbouring frontiers refused in one planning round) count
+    once."""
+
+    def __init__(self, base_sec=90.0, factor=3.0, max_attempts=3, radius=1.5, block_radius=1.0, same_round_sec=5.0):
+        self.base_sec = float(base_sec)
+        self.factor = float(factor)
+        self.max_attempts = int(max_attempts)
+        self.radius = float(radius)
+        self.block_radius = float(block_radius)
+        self.same_round_sec = float(same_round_sec)
+        self.marks = []     # [(x, y, until)] goals left out until `until` (inf: dropped)
+        self.history = []   # [(x, y, t)] one entry per failure round and place
+
+    def failures_near(self, xy):
+        return sum(1 for hx, hy, _ in self.history if math.hypot(hx - xy[0], hy - xy[1]) <= self.radius)
+
+    def mark(self, xy, now):
+        """Record a failure at xy; returns the cooldown (s), math.inf once the place is dropped."""
+        x, y, now = float(xy[0]), float(xy[1]), float(now)
+        same_round = any(math.hypot(hx - x, hy - y) <= self.radius and now - ht < self.same_round_sec
+                         for hx, hy, ht in self.history)
+        if not same_round:
+            self.history.append((x, y, now))
+        n = max(1, self.failures_near((x, y)))
+        cool = math.inf if n >= self.max_attempts else self.base_sec * self.factor ** (n - 1)
+        self.marks.append((x, y, now + cool))
+        return cool
+
+    def active(self, now):
+        """[(x, y)] of the goals left out right now (cooling down or dropped)."""
+        return [(x, y) for x, y, until in self.marks if now < until]
+
+    def blocked(self, xy, now):
+        return any(math.hypot(x - xy[0], y - xy[1]) < self.block_radius for x, y in self.active(now))
+
+    def retryable(self, now):
+        """True when some goals are only cooling down (not dropped): worth another look once nothing else is left."""
+        return any(now < until < math.inf for _, _, until in self.marks)
+
+    def reset(self):
+        """Give the cooling-down goals another chance now (the costmap may have changed); dropped places stay out."""
+        self.marks = [m for m in self.marks if math.isinf(m[2])]
+
+
+def resume_first(cands, robot_xy, resume_xy, radius=2.0, switch_ratio=0.5):
+    """Exploration goals [(x, y, kind)] reordered so the frontier the robot was driving to before it stopped to listen
+    comes first again (the first frontier within `radius` of `resume_xy`). Without this every listening stop scores
+    all frontiers afresh, and on a long drive a far frontier on the other side of the map can win by a metre of
+    heading or cluster size: the robot turns around half way and crosses the map twice.
+    The robot still switches when the best other goal is less than `switch_ratio` times as far as the resumed one
+    (a frontier that opened up beside its route). Unchanged when resume_xy is None or the frontier is gone."""
+    if resume_xy is None or not cands:
+        return list(cands)
+    rx, ry = float(robot_xy[0]), float(robot_xy[1])
+    hit = next((i for i, c in enumerate(cands) if c[2] == 'frontier'
+                and math.hypot(c[0] - resume_xy[0], c[1] - resume_xy[1]) <= radius), None)
+    if hit is None or hit == 0:
+        return list(cands)
+    d_resume = math.hypot(cands[hit][0] - rx, cands[hit][1] - ry)
+    d_best = math.hypot(cands[0][0] - rx, cands[0][1] - ry)
+    if d_best < switch_ratio * d_resume:
+        return list(cands)
+    return [cands[hit]] + list(cands[:hit]) + list(cands[hit + 1:])
 
 
 def check_passive_triangulation(passive_obs, known, cfg):
@@ -1017,7 +1319,8 @@ def _ls2d(origins, dirs):
 def vantage_candidates(frog_xyz, robot_xy, kind, grid, cfg, allow_unknown=False, known=None,
                        extra_radii=None, max_cost=None):
     """Camera viewpoints around a frog, best first: [(score, (x, y, yaw_to_frog), standoff, los_clear)].
-    `kind` is 'ground' or 'elevated' (from classify_height / classify_frog_height). Line of sight is
+    `kind` is 'ground' or 'elevated' (from classify_height / classify_frog_height). Viewpoints farther from the frog
+    than photo_max_range_m are never offered: at 640 px and 62 deg a 4.4 cm frog is ~8 px wide at 3 m. Line of sight is
     checked on the costmap (lethal cells between viewpoint and frog block the view of a frog on the
     ground); for an elevated frog low obstacles do not block, so only the trunk itself (skipped) is near it.
     allow_unknown=False keeps only viewpoints the robot has already seen to be free: next to a bush or
@@ -1029,9 +1332,12 @@ def vantage_candidates(frog_xyz, robot_xy, kind, grid, cfg, allow_unknown=False,
     frog_ko = float(cfg.get('frog_keepout_m', 0.9))
     radii_list = cfg['vantage_extra_radii_m'] if extra_radii is None else extra_radii
     v_lethal = int(cfg['lethal_cost']) if max_cost is None else min(int(cfg['lethal_cost']), int(max_cost))
+    max_range = float(cfg.get('photo_max_range_m', float('inf')))
     out = []
     for extra in radii_list:
         r = standoff + extra
+        if r > max_range + 1e-6:     # a frog a few pixels wide is no photo
+            continue
         for k in range(cfg['vantage_angles']):
             a = 2 * math.pi * k / cfg['vantage_angles']
             vx, vy = fx + r * math.cos(a), fy + r * math.sin(a)
@@ -1082,6 +1388,51 @@ def alternate_side_vantages(frog_xyz, current_xy, kind, grid, cfg, known=None, m
         alt.append((base_score + opp_bonus, (vx, vy, yaw), r, los))
     alt.sort(key=lambda t: t[0])
     return alt
+
+
+def approach_points(frog_xy, robot_xy, grid, cfg, known=None, sectors=8, per_sector=3):
+    """Places to drive to when no camera viewpoint around a frog is reachable yet, so the sensors map its
+    surroundings: in each of `sectors` directions around the frog, up to `per_sector` seen-free spots (lattice 0.5 m,
+    >= 1 m apart) within approach_max_m and outside keepout_m, nearest to the frog first (when the nearest one is a
+    pocket enclosed by bush, a farther one may still be reachable). All of them nearest to the frog first. [(x, y)]"""
+    if grid is None:
+        return []
+    fx, fy = float(frog_xy[0]), float(frog_xy[1])
+    max_r = float(cfg.get('approach_max_m', 8.0))
+    min_r = max(float(cfg.get('keepout_m', 1.2)), float(cfg.get('standoff_ground_m', 1.4)))
+    clearance = float(cfg['clearance_m'])
+    lethal = min(int(cfg['lethal_cost']), int(cfg.get('vantage_max_cost', cfg['lethal_cost'])))
+    area = cfg.get('survey_area')
+    margin = float(cfg.get('area_margin_m', 1.0))
+    frog_ko = float(cfg.get('frog_keepout_m', 0.9))
+    by_sector = collections.defaultdict(list)
+    for dx in np.arange(-max_r, max_r + 1e-6, 0.5):
+        for dy in np.arange(-max_r, max_r + 1e-6, 0.5):
+            r = math.hypot(dx, dy)
+            if r < min_r or r > max_r:
+                continue
+            px, py = fx + float(dx), fy + float(dy)
+            if area is not None:
+                xmin, xmax, ymin, ymax = (float(v) for v in area)
+                if not (xmin + margin <= px <= xmax - margin and ymin + margin <= py <= ymax - margin):
+                    continue
+            sec = int(((math.atan2(dy, dx) + math.pi) / (2 * math.pi)) * sectors) % sectors
+            by_sector[sec].append((r, (px, py)))
+    out = []
+    for cands in by_sector.values():
+        picked = []
+        for r, (px, py) in sorted(cands):
+            if len(picked) >= per_sector:
+                break
+            if any(math.hypot(px - q[0], py - q[1]) < 1.0 for _, q in picked):
+                continue
+            if not grid.is_free(px, py, clearance, lethal, allow_unknown=False):
+                continue
+            if in_frog_keepout((px, py), known, frog_ko):
+                continue
+            picked.append((r, (px, py)))
+        out += picked
+    return [pt for _, pt in sorted(out)]
 
 
 # ------------------------------------------------------------------------- staged return-home
@@ -1136,12 +1487,23 @@ def next_home_waypoints(robot_xy, home_xy, breadcrumbs, grid, cfg, failed=None):
             if snapped_h is not None:
                 _add_cand(snapped_h, sep=0.5)
 
-    # 1) Recorded breadcrumbs (`good_spots` / `listened`) on known-free ground (`allow_unknown=False`)
-    #    that advance toward home: include BOTH farthest-along-route (fast long hops when mapped) AND
-    #    nearest-step progressive breadcrumbs (around L-bends where diagonal shortcuts cross `-1`).
+    # 1) Recorded breadcrumbs (`good_spots`) on known-free ground (`allow_unknown=False`) that advance toward home.
+    #    When `breadcrumbs` is chronological from `home` (`breadcrumbs[0]` near `home`), cap at `idx_limit` (the
+    #    earliest breadcrumb near the robot) so dead-end branches beyond the robot (e.g. an upper switchback ridge tip
+    #    that happens to have smaller Euclidean `d_rem` across a cliff) can never pull the robot back into the dead end.
     if breadcrumbs:
+        ordered_from_home = math.hypot(float(breadcrumbs[0][0]) - hx, float(breadcrumbs[0][1]) - hy) <= 3.0
+        near_idx = [i for i, (bx, by) in enumerate(breadcrumbs)
+                    if math.hypot(float(bx) - rx, float(by) - ry) <= 1.8]
+        if near_idx:
+            idx_limit = min(near_idx)
+        else:
+            idx_limit = min(range(len(breadcrumbs)),
+                            key=lambda i: math.hypot(float(breadcrumbs[i][0]) - rx, float(breadcrumbs[i][1]) - ry)) + 1
+        bc_pool = breadcrumbs[:idx_limit] if ordered_from_home else breadcrumbs
+
         bc_valid = []
-        for bx, by in breadcrumbs:
+        for bx, by in bc_pool:
             bx, by = float(bx), float(by)
             if not _inside_margin(bx, by, pad=1.0):
                 continue
@@ -1168,7 +1530,36 @@ def next_home_waypoints(robot_xy, home_xy, breadcrumbs, grid, cfg, failed=None):
         for _, _, pt in sorted(bc_valid, key=lambda t: t[1]):
             if _add_cand(pt, sep=1.5):
                 added_near += 1
-                if added_near >= 3:
+                if added_near >= 2:
+                    break
+        # 1c) Chronological trail-retrace fallback (switchbacks / U-canyons where routing back to home
+        #     temporarily increases Euclidean distance `d_rem` around a hairpin while direct shortcuts cross cliffs).
+        retrace_pts = []
+        for i in range(min(idx_limit, len(breadcrumbs)) - 1, -1, -1):
+            bx, by = float(breadcrumbs[i][0]), float(breadcrumbs[i][1])
+            if not _inside_margin(bx, by, pad=1.0) or math.hypot(bx - rx, by - ry) < 1.8:
+                continue
+            if any(math.hypot(bx - fx, by - fy) < failed_r for fx, fy in failed):
+                continue
+            pt = (bx, by)
+            if grid is not None:
+                snapped = grid.nearest_free(bx, by, clearance, lethal, max_search=2.0, allow_unknown=False)
+                if snapped is None:
+                    continue
+                pt = snapped
+            retrace_pts.append(pt)
+        # Immediate steps back along the driven trail first (guaranteed reachable around hairpins), then longer hops
+        added_ret = 0
+        for pt in retrace_pts:
+            if _add_cand(pt, sep=2.5):
+                added_ret += 1
+                if added_ret >= 3:
+                    break
+        added_far_ret = 0
+        for pt in reversed(retrace_pts):
+            if _add_cand(pt, sep=3.0):
+                added_far_ret += 1
+                if added_far_ret >= 2:
                     break
 
     # 2) Known-free frontier staging point along ray toward home (bridges `-1` gaps ~4.5 m at a time)
@@ -1372,9 +1763,109 @@ def path_unknown_run_m(points, grid, skip_start_m=0.35):
     return float(max_run)
 
 
+def outside_area_m(xy, area):
+    """How far (m) a point lies outside the survey area [xmin, xmax, ymin, ymax]; 0 inside it."""
+    xmin, xmax, ymin, ymax = (float(v) for v in area)
+    dx = max(xmin - float(xy[0]), 0.0, float(xy[0]) - xmax)
+    dy = max(ymin - float(xy[1]), 0.0, float(xy[1]) - ymax)
+    return math.hypot(dx, dy)
+
+
+def path_leaves_area(points, area, margin, start_out=0.0):
+    """True when a path goes farther than `margin` outside the survey area (or, from a start already outside, farther
+    out than it started). The operator's area is a geofence: beyond it the ground may not exist at all (a void the
+    sensors get no return from and the costmap only knows as unknown)."""
+    limit = max(float(margin), float(start_out) + 0.05)
+    return any(outside_area_m(p, area) > limit for p in points)
+
+
+def inside_depth_m(xy, area):
+    """How far (m) a point lies inside the survey area from its nearest edge; negative outside it."""
+    xmin, xmax, ymin, ymax = (float(v) for v in area)
+    x, y = float(xy[0]), float(xy[1])
+    d = min(x - xmin, xmax - x, y - ymin, ymax - y)
+    return d if d >= 0.0 else -outside_area_m(xy, area)
+
+
+def fence_return_cmd(pose, area, inset=0.5, done_depth=0.3, speed=0.12, max_wz=0.6, k_wz=1.5):
+    """Velocity (vx, wz, done) that brings a robot at or beyond the geofence back into the survey area, without Nav2.
+
+    Regression (2026-12-02 forest run 4): homing from the east edge, each new Nav2 goal started from outside the
+    fence first carried the robot a little farther out before it turned, and the runtime fence allowed each new goal
+    to start 0.1 m farther out than the last; four goals later it fell off the terrain edge.
+    Here the robot heads for the nearest point `inset` m inside the area, forward or in reverse, whichever needs less
+    turning (reversing retraces the way it most likely came in and never makes it spin a half turn on the edge).
+    Translation fades with the heading error (cos), so a large error turns it nearly on the spot first.
+    `pose` is (x, y, ..., yaw) with yaw last; done once it is `done_depth` m inside."""
+    x, y, yaw = float(pose[0]), float(pose[1]), float(pose[-1])
+    if inside_depth_m((x, y), area) >= float(done_depth):
+        return 0.0, 0.0, True
+    xmin, xmax, ymin, ymax = (float(v) for v in area)
+    tx = min(max(x, xmin + inset), xmax - inset) if xmax - xmin > 2 * inset else 0.5 * (xmin + xmax)
+    ty = min(max(y, ymin + inset), ymax - inset) if ymax - ymin > 2 * inset else 0.5 * (ymin + ymax)
+    a = math.atan2(ty - y, tx - x)
+    err_f = wrap(a - yaw)
+    err_r = wrap(a - yaw - math.pi)
+    sign, err = (1.0, err_f) if abs(err_f) <= abs(err_r) else (-1.0, err_r)
+    wz = max(-float(max_wz), min(float(max_wz), float(k_wz) * err))
+    vx = sign * float(speed) * max(0.0, math.cos(err))
+    return vx, wz, False
+
+
+def unstick_escape_plan(pose, grid, area=None, target_xy=None, speed=0.14, max_dist=0.45,
+                        min_dist=0.18, obs_cost=85, clearance=0.18):
+    """Short direct-velocity escape arc `{'vx', 'wz', 'dist_m', 'end_xy'}` (or `None`) when Nav2 is
+    footprint-locked against an obstacle (e.g. front bumper stopped in front of a tree so Nav2's BackUp
+    and DWB reject `t = 0` even though the ground behind the robot is clear).
+
+    Checks ONLY the *leading* bumper along each candidate reverse/forward arc so an obstacle touching
+    the opposite bumper never blocks backing away into known-free (`0 <= cost < obs_cost`), inside-fence
+    ground."""
+    x0, y0, yaw0 = float(pose[0]), float(pose[1]), float(pose[-1])
+    spd = float(speed)
+    ds = 0.05
+    n_steps = max(1, int(round(float(max_dist) / ds)))
+    best = None
+    for sign in (-1.0, 1.0):
+        for wz in (0.0, 0.35, -0.35):
+            xc, yc, yawc = x0, y0, yaw0
+            free_d = 0.0
+            end_xy = (x0, y0)
+            for k in range(1, n_steps + 1):
+                dt = ds / max(spd, 1e-3)
+                yaw_mid = wrap(yawc + 0.5 * wz * dt)
+                xc += sign * ds * math.cos(yaw_mid)
+                yc += sign * ds * math.sin(yaw_mid)
+                yawc = wrap(yawc + wz * dt)
+                bx = xc + sign * 0.16 * math.cos(yawc)
+                by = yc + sign * 0.16 * math.sin(yawc)
+                if area is not None and inside_depth_m((bx, by), area) < 0.20:
+                    break
+                if grid is not None:
+                    if grid.cost(bx, by) < 0:
+                        break
+                    if grid.max_cost_disc(bx, by, 0.13) >= int(obs_cost):
+                        break
+                free_d = k * ds
+                end_xy = (xc, yc)
+            if free_d < float(min_dist):
+                continue
+            end_cost = 0 if grid is None else max(0, grid.max_cost_disc(end_xy[0], end_xy[1], float(clearance)))
+            score = 4.0 * free_d - 0.04 * end_cost + (0.25 if sign < 0 else 0.0) - 0.08 * abs(wz)
+            if target_xy is not None:
+                d0 = math.hypot(float(target_xy[0]) - x0, float(target_xy[1]) - y0)
+                d1 = math.hypot(float(target_xy[0]) - end_xy[0], float(target_xy[1]) - end_xy[1])
+                score += 0.5 * (d0 - d1)
+            cand = {'vx': float(sign * spd), 'wz': float(wz), 'dist_m': round(free_d, 3),
+                    'end_xy': (float(end_xy[0]), float(end_xy[1]))}
+            if best is None or score > best[0]:
+                best = (score, cand)
+    return None if best is None else best[1]
+
+
 def path_terrain_cost(points, grid, slope_weight=3.0):
-    """Terrain-weighted path length (metres equivalent): flat ground (cost 0) weighs 1.0x, while
-    sloped/rough cells weigh up to (1 + slope_weight)x so easier low-slope routes beat steep detours."""
+    """Cost-weighted path length (metres equivalent): free flat ground (cost 0) weighs 1.0x,
+    cells with cost (graded slopes, inflation around obstacles, unconfirmed steep slopes) up to (1 + slope_weight)x."""
     if grid is None or slope_weight <= 0.0:
         return path_length(points)
     total = 0.0

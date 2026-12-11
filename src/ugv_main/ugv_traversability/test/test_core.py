@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from ugv_traversability.cloud_utils import apply, quat_to_rot, rot_to_rpy, rpy_to_rot  # noqa: E402
 from ugv_traversability.elevation_map import RollingElevationMap  # noqa: E402
 from ugv_traversability.features import (TraversabilityParams, clamp_footprint_cost,  # noqa: E402
-                                         compute_traversability, fit_planes, robust_gradient, step_heights)
+                                         compute_traversability, detect_dropoffs, fit_planes,
+                                         robust_gradient, step_heights)
 
 RES = 0.05
 P = TraversabilityParams()
@@ -39,7 +40,7 @@ def test_flat_ground_is_free():
     assert np.nanmax(interior(L['slope_deg'])) < 0.1
 
 
-@pytest.mark.parametrize('deg,expect', [(5, 'free'), (10, 'free'), (18, 'costly'), (30, 'lethal')])
+@pytest.mark.parametrize('deg,expect', [(5, 'free'), (10, 'free'), (18, 'graded'), (22, 'graded'), (30, 'lethal')])
 def test_planar_slopes(deg, expect):
     X, Y = grid()
     th = np.radians(deg)
@@ -52,8 +53,9 @@ def test_planar_slopes(deg, expect):
     c = interior(L['cost'])
     if expect == 'free':
         assert (c == 0).all()
-    elif expect == 'costly':
-        assert ((c > 0) & (c < 100)).all()
+    elif expect == 'graded':       # a drivable foothill costs more the steeper it is, but is never lethal
+        ramp = P.slope_max_cost * (deg - P.slope_safe_deg) / (P.slope_critical_deg - P.slope_safe_deg)
+        assert np.allclose(c, ramp, atol=2.0) and c.max() <= P.slope_max_cost
     else:
         assert (c == 100).all()
 
@@ -85,13 +87,82 @@ def test_curb_on_slope_detected():
     assert (L['cost'][10:-10, 5:col - 8] == 0).all()
 
 
-def test_box_obstacle_and_roughness():
+def test_drivable_cost_comes_from_slope_only():
+    """Roughness and sub-critical steps are never scored: a known cell is lethal or costs exactly its slope's ramp."""
+    X, Y = grid()
+    rng = np.random.default_rng(1)
+    h = np.tan(np.radians(15)) * X + rng.normal(0, 0.004, X.shape)
+    h[(np.abs(X - 0.5) < 0.1) & (np.abs(Y) < 0.1)] += 0.08
+    L = compute_traversability(h, P)
+    c = L['cost']
+    ramp = P.slope_max_cost * np.clip(
+        (L['slope_deg'] - P.slope_safe_deg) / (P.slope_critical_deg - P.slope_safe_deg), 0.0, 1.0)
+    drivable = (c >= 0) & (c < 100)
+    assert drivable.any() and (c == 100).any()
+    assert np.allclose(c[drivable], ramp[drivable], atol=0.51) and c[drivable].max() <= P.slope_max_cost
+    # the same texture on flat ground stays free
+    flat = compute_traversability(rng.normal(0, 0.004, X.shape), P)['cost']
+    assert (interior(flat) == 0).all()
+
+
+@pytest.mark.parametrize('slope_deg', [0.0, 12.0, 18.0])
+def test_small_dents_do_not_lock_the_costmap(slope_deg):
+    """Dents and bumps of a few cm (wheel ruts, footprints, roots under leaf litter) on flat or sloped ground are
+    drivable: cost 0 on flat ground and never above slope_max_cost (below the survey's path_max_cost) on a slope, so
+    they never close the costmap around the robot."""
+    X, Y = grid(n=100)
+    h = np.tan(np.radians(slope_deg)) * X
+    for cx, cy, depth, sig in [(-1.2, 0.5, 0.03, 0.08), (0.0, 0.0, 0.035, 0.10), (1.0, -0.8, 0.025, 0.06),
+                               (0.6, 1.2, -0.02, 0.07)]:   # three dents, one bump
+        h = h - depth * np.exp(-((X - cx) ** 2 + (Y - cy) ** 2) / (2 * sig * sig))
+    h = h - 0.02 * np.clip(1.0 - np.abs(Y + 1.6) / 0.06, 0.0, 1.0)   # a 2 cm wheel rut across the map
+    L = compute_traversability(h, P)
+    c = interior(L['cost'])
+    assert c.min() >= 0 and c.max() <= (0 if slope_deg == 0.0 else P.slope_max_cost), np.unique(c)
+
+
+def test_sparse_far_rings_on_open_ground_are_bridged():
+    """Regression (2026-12-10 merge): windows on one lidar ring have no proven step (NaN, see min_step_cells), but ring
+    bridging needs the raw step along the ring. Fed the blanked layer it bridged nothing, so open ground beyond the
+    depth camera (2 m) never cleared ghost marks."""
+    X, Y = grid(n=160)
+    R = np.hypot(X, Y)
+    h = np.where(R < 1.6, 0.0, np.nan)
+    for ring in (2.0, 2.6, 3.4):
+        h[np.abs(R - ring) < 0.03] = 0.0
+    L = compute_traversability(h, P, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    far = np.isfinite(h) & (R > 1.8)
+    assert (L['cost'][far] == 0).mean() > 0.85      # 0.65 without the raw step
+    gaps = ~np.isfinite(h) & (R > 2.1) & (R < 3.3)
+    assert (L['terrain_cost'][gaps] == 0).mean() > 0.5
+    # a ring that is broken along itself (grass tuft on it) is not bridged over
+    bump = np.abs(np.arctan2(Y, X)) < 0.06
+    h2 = h.copy()
+    h2[far & bump] += 0.10 * (np.random.default_rng(0).random(int((far & bump).sum())) > 0.5)
+    L2 = compute_traversability(h2, P, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    core = gaps & (np.abs(np.arctan2(Y, X)) < 0.04)
+    assert (L2['terrain_cost'][core] == 0).mean() < 0.2
+
+
+def test_single_lidar_ring_is_unknown_not_lethal():
+    """One ring of a 16-ch lidar at 2-4 m measures the ground along a line only. Its noise along the arc must not be
+    read as steps (lethal speckles on open ground); the cells stay unknown until more of the ground is seen."""
+    X, Y = grid()
+    rng = np.random.default_rng(2)
+    h = np.full(X.shape, np.nan)
+    rows = [20, 50]
+    h[rows, :] = rng.normal(0, 0.012, (len(rows), X.shape[1]))
+    L = compute_traversability(h, P)
+    assert not (L['cost'] == 100).any()
+
+
+def test_box_obstacle_and_rubble():
     X, Y = grid()
     rng = np.random.default_rng(0)
-    h = rng.normal(0, 0.002, X.shape)  # sensor-noise level roughness -> free
+    h = rng.normal(0, 0.002, X.shape)  # sensor-noise level bumps -> free
     L = compute_traversability(h, P)
-    assert (interior(L['cost']) < 20).all()
-    # rubble: 3 cm std
+    assert (interior(L['cost']) == 0).all()
+    # rubble: 3 cm std (elevation changes beyond the wheel radius)
     h2 = rng.normal(0, 0.03, X.shape)
     L2 = compute_traversability(h2, P)
     assert np.mean(interior(L2['cost']) == 100) > 0.9
@@ -119,7 +190,7 @@ def test_sparse_rings_like_lidar():
     X, Y = grid()
     h = np.tan(np.radians(8)) * X
     h[np.arange(h.shape[0]) % 3 != 0, :] = np.nan
-    a, b, zc, r, ok = fit_planes(h, RES, P.plane_radius, P.min_valid_ratio)
+    a, b, zc, ok = fit_planes(h, RES, P.plane_radius, P.min_valid_ratio, P.min_support_spread_m)
     s = np.degrees(np.arctan(np.hypot(a, b)))[ok]
     assert ok.mean() > 0.2
     assert np.allclose(s, 8, atol=0.3)
@@ -333,7 +404,7 @@ def test_convex_rollover_horizon_flags_lip_before_complete_occlusion():
     u = np.maximum(X - 0.35, 0.0)
     h = -0.36 * (u ** 2)
     h[X > 1.05] = np.nan
-    p = TraversabilityParams(slope_safe_deg=8.0, slope_critical_deg=23.0, step_outlier_trim=1)
+    p = TraversabilityParams(slope_critical_deg=23.0, step_outlier_trim=1)
     L = compute_traversability(h, p, sensor_xy=(0.0, 0.0), X=X, Y=Y)
     rim = (X >= 0.96) & (X <= 1.05) & (np.abs(Y) < 0.5)
     assert (L['cost'][rim] == 100).mean() > 0.8
@@ -431,3 +502,155 @@ def test_rolling_cost_grid_pinned_in_map_frame_despite_odom_drift():
     ix_h = int(np.floor((47.0 - g.origin[0]) / g.res))
     iy_h = int(np.floor((1.0 - g.origin[1]) / g.res))
     assert g.data[iy_h, ix_h] == 0, f'home cell drifted to unknown? got {g.data[iy_h, ix_h]}'
+
+
+def test_node_reads_only_existing_params_and_yaml_has_no_removed_keys():
+    """The node copies ROS parameters onto TraversabilityParams fields; a field that no longer exists (roughness,
+    graded slope weights) would crash it at startup, and a stale yaml key would be silently ignored."""
+    import re
+    import yaml
+    here = os.path.join(os.path.dirname(__file__), '..')
+    node = open(os.path.join(here, 'ugv_traversability', 'traversability_node.py'), encoding='utf-8').read()
+    fields = set(re.findall(r'^\s+p\.(\w+) = ', node, re.M))
+    assert fields and all(hasattr(TraversabilityParams(), f) for f in fields), fields
+    cfg = yaml.safe_load(open(os.path.join(here, 'config', 'traversability.yaml'), encoding='utf-8'))
+    rp = cfg['terrain_traversability']['ros__parameters']
+    for k in rp:
+        assert 'rough' not in k and not k.endswith('_safe') and not k.startswith('weight_'), k
+        assert f"'{k}'" in node, f'{k} in traversability.yaml is not read by the node'
+
+
+def test_motion_clock_freezes_expiry_while_stationary_and_ages_when_driving():
+    """Regression for 2026-12-02 forest run 3 (`new_forest3`):
+    Standing still for 15-45 s during an acoustic hunt previously wiped out 85-95% of `RollingElevationMap`
+    because a 16-ring lidar only hits discrete rings (>= 0.85 m). `MotionClock` must freeze aging while the
+    robot stands still and resume normal 1x aging once the robot translates or rotates."""
+    from ugv_traversability.elevation_map import MotionClock, RollingElevationMap
+
+    clk = MotionClock(min_dist=0.01, min_yaw=0.015, max_step=0.5)
+    m = RollingElevationMap(length=8.0, resolution=0.05, alpha=0.4, max_age=12.0)
+    m.move_to(0.0, 0.0)
+
+    # Initial scan while arriving at (0, 0) fills a patch of ground and a nearby bush obstacle
+    xs, ys = np.meshgrid(np.linspace(-1.5, 1.5, 31), np.linspace(-1.5, 1.5, 31))
+    pts = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    pts = np.vstack([pts, [[0.55, 0.35, 0.25]]])
+    t_m = clk.update(0.0, 0.0, 0.0, stamp=100.0)
+    m.insert(pts, t_m)
+    known_initial = int(np.isfinite(m.h).sum())
+    assert known_initial >= 500
+
+    # Stand still for 45 s (simulating a long frog-listening stop): zero cells may expire!
+    for dt in np.linspace(0.1, 45.0, 90):
+        t_m = clk.update(0.002, -0.001, 0.003, stamp=100.0 + float(dt))
+        m.expire(t_m)
+    assert t_m == pytest.approx(0.0)
+    assert int(np.isfinite(m.h).sum()) == known_initial
+
+    # Resume driving at 0.25 m/s: first step advances at most max_step (0.5 s), and after >12.5 s of driving
+    # unrefreshed cells behind the robot cleanly expire.
+    x = 0.0
+    for k in range(1, 140):   # 14.0 s at 10 Hz -> 3.5 m driven, > 12.0 s of motion
+        x += 0.025
+        t_m = clk.update(x, 0.0, 0.0, stamp=145.0 + 0.1 * k)
+    assert 13.5 <= t_m <= 14.5
+    m.expire(t_m)
+    assert int(np.isfinite(m.h).sum()) == 0
+
+
+def _patchy_terrain(seed, n=60):
+    """Rolling ground with a ledge, sensor noise and unmeasured cells."""
+    rng = np.random.default_rng(seed)
+    X, Y = grid(n)
+    h = 0.10 * np.sin(1.7 * X) + 0.08 * np.cos(1.3 * Y) - 0.35 * (X > 0.9) + rng.normal(0, 0.006, X.shape)
+    h[rng.random(X.shape) < 0.45] = np.nan
+    return h, X, Y
+
+
+def test_fast_step_heights_match_sorting_every_window():
+    """The running two-smallest/two-largest pass must give exactly what sorting each window gives."""
+    res, radius, k = 0.05, 0.10, 2
+    for seed, trim in ((0, 0), (1, 1), (2, 1)):
+        h, _, _ = _patchy_terrain(seed)
+        gx, gy = robust_gradient(h, res, 0.15)
+        got = step_heights(h, res, radius, gx, gy, trim=trim)
+        gx, gy = np.nan_to_num(gx), np.nan_to_num(gy)
+        hp = np.pad(h, k, constant_values=np.nan)
+        want = np.full(h.shape, np.nan)
+        for iy, ix in zip(*np.nonzero(np.isfinite(h))):
+            r = np.array([hp[iy + k + dy, ix + k + dx] - res * (gx[iy, ix] * dx + gy[iy, ix] * dy)
+                          for dy in range(-k, k + 1) for dx in range(-k, k + 1)])
+            r = np.sort(r[np.isfinite(r)])
+            if len(r) >= 2:
+                cut = trim if len(r) >= 2 * trim + 3 else 0
+                want[iy, ix] = r[len(r) - 1 - cut] - r[cut]
+        np.testing.assert_allclose(got, want, atol=1e-12, equal_nan=True)
+
+
+def test_fast_plane_fit_matches_least_squares():
+    h, _, _ = _patchy_terrain(3)
+    res, k = 0.05, 3
+    a, b, zc, ok, resid = fit_planes(h, res, 0.15, 0.3, with_residual=True)
+    cells = np.argwhere(ok)
+    assert len(cells) > 500
+    for iy, ix in cells[::37]:
+        y0, x0 = max(iy - k, 0), max(ix - k, 0)
+        win = h[y0:iy + k + 1, x0:ix + k + 1]
+        wy, wx = np.nonzero(np.isfinite(win))
+        A = np.stack([(wx + x0 - ix) * res, (wy + y0 - iy) * res, np.ones(len(wx))], axis=1)
+        z = win[wy, wx]
+        sol = np.linalg.lstsq(A, z, rcond=None)[0]
+        np.testing.assert_allclose([a[iy, ix], b[iy, ix], zc[iy, ix]], sol, atol=1e-8)
+        np.testing.assert_allclose(resid[iy, ix], np.sqrt(np.mean((z - A @ sol) ** 2)), atol=1e-8)
+    half = np.zeros(h.shape, dtype=bool)
+    half[:, :30] = True
+    ok_half = fit_planes(h, res, 0.15, 0.3, only=half)[3]
+    assert np.array_equal(ok_half, ok & half)
+
+
+def test_dropoff_ray_march_matches_walking_each_ray():
+    """Reference: walk every 2 deg ray outward and compare each return with the last smooth ground before it."""
+    p = TraversabilityParams(step_outlier_trim=1, slope_critical_deg=23.0, convex_horizon_range=0.0)
+    flagged = 0
+    for seed in range(4):
+        h, X, Y = _patchy_terrain(seed)
+        a, b, _, ok = fit_planes(h, p.resolution, p.plane_radius, p.min_valid_ratio)
+        gx, gy = robust_gradient(h, p.resolution, p.plane_radius)
+        step = step_heights(h, p.resolution, p.step_radius, gx, gy, trim=1)
+        slope = np.degrees(np.arctan(np.hypot(a, b)))
+        drop, cliff, _ = detect_dropoffs(h, p, ok, slope, gx, gy, step, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+
+        r = np.hypot(X, Y)
+        smooth = np.isfinite(h) & ok & (np.nan_to_num(step) < p.step_critical)
+        ray = np.clip(np.floor((np.arctan2(Y, X) + np.pi) * (180 / (2 * np.pi))).astype(int), 0, 179)
+        want = {'drop': np.zeros(h.shape, bool), 'cliff': np.zeros(h.shape, bool)}
+        for az in range(180):
+            cells = np.argwhere(np.isfinite(h) & (ray == az) & (r >= 0.15) & (r <= p.dropoff_max_range))
+            anchor = None
+            for c in sorted(map(tuple, cells), key=lambda c: r[c]):
+                if anchor is not None:
+                    dr, dz = r[c] - r[anchor], h[anchor] - h[c]
+                    if dr >= 1.5 * p.resolution and dz >= p.dropoff_min_depth \
+                            and dz / dr >= np.tan(np.radians(p.slope_critical_deg)):
+                        kinds = ['drop'] + (['cliff'] if dz / dr >= np.tan(np.radians(50.0)) else [])
+                        for kind in kinds:
+                            want[kind][anchor] = True
+                            if dr <= 0.60:
+                                want[kind][c] = True
+                if smooth[c]:
+                    anchor = c
+        for got, w in ((drop, want['drop']), (cliff, want['cliff'])):
+            grown = np.zeros(h.shape, bool)          # detect_dropoffs thickens the lip by one measured cell
+            for iy, ix in np.argwhere(w):
+                grown[max(iy - 1, 0):iy + 2, max(ix - 1, 0):ix + 2] = True
+            assert np.array_equal(got, w | (grown & np.isfinite(h)))
+        flagged += int(want['drop'].sum())
+    assert flagged > 50
+
+
+def test_node_receives_tf_on_its_own_thread():
+    """Regression (2026-12-10 forest runs): TF shared the node's only thread with a 105-129 ms map computation every
+    125 ms. Poses came too late, up to 143 of 160 clouds per 10 s were dropped, and /obstacles was seconds old."""
+    src = open(os.path.join(os.path.dirname(__file__), '..', 'ugv_traversability', 'traversability_node.py'),
+               encoding='utf-8').read()
+    assert 'TransformListener(self.tf_buffer, None, spin_thread=True)' in src

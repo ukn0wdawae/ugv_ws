@@ -226,8 +226,9 @@ def test_gazebo_model_meshes_and_base_link_chassis_resolution(ws_root, tmp_path)
 
 def test_behavior_server_routes_through_velocity_smoother_and_collision_monitor(ws_root):
     """Regression: behavior_server (BackUp, Spin, DriveOnHeading) must remap ('cmd_vel', 'cmd_vel_nav')
-    just like controller_server so recovery behaviors never publish straight to /cmd_vel bypassing
-    velocity_smoother and collision_monitor, and velocity_smoother must permit negative BackUp speed."""
+    so recovery behaviors never publish straight to /cmd_vel bypassing velocity_smoother and collision_monitor, and
+    velocity_smoother must permit negative BackUp speed. controller_server reaches the same chain through
+    speed_governor (cmd_vel_path -> cmd_vel_nav)."""
     import yaml
 
     launch_path = os.path.join(
@@ -248,10 +249,14 @@ def test_behavior_server_routes_through_velocity_smoother_and_collision_monitor(
 
     ns['_build_nav2_nodes']('/tmp/fake_nav2.yaml', True, True)
     by_exec = {n['executable']: n for n in captured_nodes}
-    for exe in ('controller_server', 'behavior_server'):
+    for exe, out in (('controller_server', 'cmd_vel_path'), ('behavior_server', 'cmd_vel_nav')):
         assert exe in by_exec, f'{exe} missing from _build_nav2_nodes'
-        assert ('cmd_vel', 'cmd_vel_nav') in by_exec[exe]['remappings'], (
-            f'{exe} must remap cmd_vel -> cmd_vel_nav so it flows through velocity_smoother & collision_monitor')
+        assert ('cmd_vel', out) in by_exec[exe]['remappings'], (
+            f'{exe} must remap cmd_vel -> {out} so it flows through velocity_smoother & collision_monitor')
+    assert by_exec['speed_governor']['package'] == 'ugv_traversability'
+    gov = open(os.path.join(ws_root, 'src', 'ugv_main', 'ugv_traversability', 'ugv_traversability', 'speed_governor.py'),
+               encoding='utf-8').read()
+    assert "create_publisher(Twist, 'cmd_vel_nav'" in gov and "create_subscription(Twist, 'cmd_vel_path'" in gov
     assert ('cmd_vel', 'cmd_vel_nav') in by_exec['velocity_smoother']['remappings']
     assert ('cmd_vel_smoothed', 'cmd_vel_smoothed') in by_exec['velocity_smoother']['remappings']
 

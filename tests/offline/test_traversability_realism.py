@@ -23,12 +23,17 @@ def _params_from_yaml(trav_cfg):
         step_radius=float(rp.get('step_radius', 0.10)),
         step_outlier_trim=int(rp.get('step_outlier_trim', 1)),
         min_valid_ratio=float(rp.get('min_valid_ratio', 0.3)),
+        min_step_cells=int(rp.get('min_step_cells', 6)),
+        min_support_spread_m=float(rp.get('min_support_spread_m', 0.035)),
         slope_safe_deg=float(rp.get('slope_safe_deg', 8.0)),
         slope_critical_deg=float(rp.get('slope_critical_deg', 24.0)),
-        step_safe=float(rp.get('step_safe', 0.02)),
+        slope_max_cost=int(rp.get('slope_max_cost', 82)),
         step_critical=float(rp.get('step_critical', 0.045)),
-        roughness_safe=float(rp.get('roughness_safe', 0.010)),
-        roughness_critical=float(rp.get('roughness_critical', 0.030)),
+        far_plane_radius=float(rp.get('far_plane_radius', 0.55)),
+        far_min_cells=int(rp.get('far_min_cells', 12)),
+        far_min_spread_m=float(rp.get('far_min_spread_m', 0.09)),
+        far_max_residual_m=float(rp.get('far_max_residual_m', 0.030)),
+        ring_bridge_max_gap_m=float(rp.get('ring_bridge_max_gap_m', 1.60)),
     )
     return p, rp
 
@@ -236,3 +241,246 @@ def test_deep_downhill_points_retained_and_persistent_cliff_graduates_in_global_
     for _ in range(confirm_n - 1):
         g.update_from_local(X, Y, terr, lethal_mask=lmask)
     assert int(g.data.max()) == 100
+
+
+def _raycast_16ch_lidar_heightfield(rx, ry, z_lidar, z_fn, max_r=4.4, n_az=720):
+    """Raycast the ugv_pro_audio 16-ch 3D lidar (-16..+16 deg) against an analytic terrain `z_fn(x, y)`."""
+    az = np.linspace(-math.pi, math.pi, n_az, endpoint=False)
+    elev_deg = np.linspace(-16.0, 16.0, 16)
+    pts = []
+    rs = np.arange(0.30, max_r, 0.03)
+    ca = np.cos(az)[:, None]
+    sa = np.sin(az)[:, None]
+    X_ray = rx + ca * rs[None, :]
+    Y_ray = ry + sa * rs[None, :]
+    Z_terr = z_fn(X_ray, Y_ray)
+    for el in elev_deg:
+        tan_el = math.tan(math.radians(el))
+        Z_beam = z_lidar + tan_el * rs[None, :]
+        hit = Z_beam <= Z_terr
+        any_hit = hit.any(axis=1)
+        if not any_hit.any():
+            continue
+        first_idx = np.argmax(hit[any_hit], axis=1)
+        rows = np.nonzero(any_hit)[0]
+        pts.append(np.stack([X_ray[rows, first_idx], Y_ray[rows, first_idx], Z_terr[rows, first_idx]], axis=1))
+    return np.vstack(pts) if pts else np.empty((0, 3))
+
+
+def test_graded_foothill_marked_beyond_camera_while_single_ring_stays_unknown(trav_cfg):
+    """Regression for Dec 10 hill Issue #2 (foothill border planning):
+    1) Beyond the 2.0 m depth-camera cutoff, multi-ring 3D lidar hits on a rising foothill
+       (14 deg -> 20 deg -> 26 deg) score graded non-zero costs (15..82) on the foothill and
+       lethal (100 local / 90 global) at >= 23 deg, while flat road stays cost 0.
+    2) An isolated single 1D lidar ring floating in unknown space still stays `-1` unknown."""
+    p, _ = _params_from_yaml(trav_cfg)
+    m = RollingElevationMap(length=8.0, resolution=p.resolution, alpha=1.0)
+    m.move_to(0.0, 0.0)
+
+    # Flat road for y <= 1.2 m; quadratic rising foothill for y > 1.2 m:
+    # dz/dy = 0.22 * (y - 1.2) -> ~14.8 deg at y=2.4 m, ~19.4 deg at y=2.8 m, ~25.9 deg at y=3.4 m
+    def z_hill(x, y):
+        u = np.maximum(y - 1.2, 0.0)
+        return 0.11 * (u ** 2)
+
+    # Depth camera fills near-field r <= 2.0 m; 16-ch lidar covers out to 4.4 m
+    X, Y = m.cell_centers()
+    cam = np.hypot(X, Y) <= 1.95
+    cam_pts = np.stack([X[cam], Y[cam], z_hill(X[cam], Y[cam])], axis=1)
+    lidar_pts = _raycast_16ch_lidar_heightfield(0.0, 0.0, 0.18, z_hill, max_r=4.3)
+    m.insert(cam_pts, 1.0)
+    m.insert(lidar_pts, 1.0)
+
+    L = compute_traversability(m.h, p, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    tc = L['terrain_cost']
+    c = L['cost']
+
+    # Flat road south (y in [-2.8, -0.5], |x| < 1.0) has 0 cost out past 2.5 m
+    flat_far = (Y >= -2.9) & (Y <= -2.1) & (np.abs(X) < 0.8) & (tc >= 0)
+    assert flat_far.any() and (tc[flat_far] == 0).all()
+
+    # Mid foothill (y in [2.2, 2.55], ~13-16 deg, > 2.2 m beyond camera!): graded > 10 and < 55
+    mid_fh = (Y >= 2.20) & (Y <= 2.55) & (np.abs(X) < 0.8) & (tc >= 0)
+    assert mid_fh.any(), 'foothill beyond 2 m camera cutoff remained completely unmapped (-1)!'
+    assert float(np.median(tc[mid_fh])) >= 15.0 and float(np.median(tc[mid_fh])) < 55.0
+
+    # Upper foothill border (y in [2.70, 2.95], ~18.3-21.0 deg): >= frontier_max_cost (55) yet <= slope_max_cost (82)
+    border_fh = (Y >= 2.70) & (Y <= 2.95) & (np.abs(X) < 0.8) & (tc >= 0)
+    assert border_fh.any()
+    assert float(np.median(tc[border_fh])) >= 55.0
+    assert int(tc[border_fh].max()) <= p.slope_max_cost
+
+    # Steep >= 23 deg hillside (y in [3.35, 3.75], ~25-28 deg): lethal (100 local, 90 single-scan global)
+    steep_fh = (Y >= 3.35) & (Y <= 3.75) & (np.abs(X) < 0.8) & (c >= 0)
+    assert steep_fh.any()
+    assert (c[steep_fh] == 100).mean() > 0.85
+    assert (tc[steep_fh] == 90).mean() > 0.85
+
+    # Single isolated 1D lidar ring at r = 2.8 m with NO inner ground support stays -1 unknown
+    m_single = RollingElevationMap(length=8.0, resolution=p.resolution, alpha=1.0)
+    m_single.move_to(0.0, 0.0)
+    az = np.linspace(-math.pi, math.pi, 720, endpoint=False)
+    ring_only = np.stack([2.8 * np.cos(az), 2.8 * np.sin(az), np.full_like(az, 0.5)], axis=1)
+    m_single.insert(ring_only, 1.0)
+    Xs, Ys = m_single.cell_centers()
+    Ls = compute_traversability(m_single.h, p, sensor_xy=(0.0, 0.0), X=Xs, Y=Ys)
+    assert (Ls['cost'] == -1).all(), 'isolated single 1D lidar ring must remain unknown (-1)'
+
+
+def test_wheelslip_odom_shift_and_z_climb_do_not_ghost_or_tear_open_corridor(trav_cfg):
+    """Regression for Dec 10 hill Issue #1, Option A (`boxed_in_12568.npz` & `home_stuck_12606.npz`):
+    During uphill wheelspin, wheel+IMU `odom` drifts (-1.5 m, +1.25 m, +8 deg yaw) and +0.48 m in Z
+    (+2.4 cm/scan > old 2.0 cm cap!) while `lidar_localizer` shifts `T_map_odom` to keep `map` true.
+    With `apply_frame_delta` + pre-insert `anchor_height_step(..., fast_thresh=0.04)`, pre-slip bushes
+    never project a ghost red wall across the 2.0 m open corridor and open ground never tears into steps."""
+    from ugv_traversability.elevation_map import anchor_height_step, transform_xy_grid
+
+    p, rp = _params_from_yaml(trav_cfg)
+    m = RollingElevationMap(length=8.0, resolution=p.resolution, alpha=float(rp.get('fusion_alpha', 0.35)))
+    g = RollingCostGrid(length=30.0, resolution=0.20, max_cost=90, lethal_confirm_hits=4)
+
+    # True world in `map`: 10 deg sloped open corridor along y, flanked by two bushes at x = +-1.65, y = -2.2
+    slope_y = math.tan(math.radians(10.0))
+    normal_map = np.array([0.0, -math.sin(math.radians(10.0)), math.cos(math.radians(10.0))])
+
+    def sample_world_in_map():
+        xs, ys = np.meshgrid(np.linspace(-2.5, 2.5, 101), np.linspace(-3.4, 1.2, 93))
+        xm, ym = xs.ravel(), ys.ravel()
+        zm = slope_y * ym
+        b_left = (xm + 1.65) ** 2 + (ym + 2.2) ** 2 <= 0.45 ** 2
+        b_right = (xm - 1.65) ** 2 + (ym + 2.2) ** 2 <= 0.45 ** 2
+        zm[b_left | b_right] += 0.38
+        return np.stack([xm, ym, zm], axis=1)
+
+    pts_map_true = sample_world_in_map()
+    T_gm_ref = None
+    z_fix = 0.0
+
+    # 25 scans: robot physically stationary at map (0, 0, 0), while odom slips (-1.50, +1.25, +8 deg) & +0.48 m Z
+    for k in range(25):
+        u = max(0, k - 4) / 20.0
+        ox = -1.50 * u
+        oy = 1.25 * u
+        oyaw = math.radians(8.0 * u)
+        oz = 0.48 * u  # 2.4 cm/scan Z climb during wheelspin!
+
+        # True robot pose in map is I -> T_map_odom = inv(T_odom_robot)
+        T_odom_robot = np.eye(4)
+        T_odom_robot[:3, :3] = rpy_to_rot(math.radians(10.0), 0.0, oyaw)
+        T_odom_robot[:3, 3] = (ox, oy, oz)
+        # Planar map <- odom published by lidar_localizer (x, y, z, yaw)
+        c_y, s_y = math.cos(-oyaw), math.sin(-oyaw)
+        T_gm = np.eye(4)
+        T_gm[:3, :3] = rpy_to_rot(0.0, 0.0, -oyaw)
+        T_gm[0, 3] = -(c_y * ox - s_y * oy)
+        T_gm[1, 3] = -(s_y * ox + c_y * oy)
+
+        # Sensor points in raw odom (before z_fix): inv(T_gm) @ pts_map + oz offset
+        T_mg = np.linalg.inv(T_gm)
+        pts_odom_raw = apply(T_mg, pts_map_true)
+        pts_odom_raw[:, 2] += oz
+
+        if m.origin is None or T_gm_ref is None:
+            T_gm_ref = T_gm.copy()
+        else:
+            mode, dx, dy = m.apply_frame_delta(T_mg @ T_gm_ref)
+            if mode == 'warped':
+                T_gm_ref = T_gm.copy()
+            elif mode == 'translated':
+                S_inv = np.eye(4)
+                S_inv[0, 3], S_inv[1, 3] = -dx, -dy
+                T_gm_ref = T_gm_ref @ S_inv
+
+        m.move_to(ox, oy)
+        zr = oz + z_fix
+        rot_z = rpy_to_rot(0.0, 0.0, oyaw)
+        n_odom = rot_z @ normal_map
+        z_map = m.ground_height_at(ox, oy, normal=n_odom)
+        dz = anchor_height_step(z_map, zr, fast_thresh=0.04)
+        z_fix += dz
+        zr += dz
+
+        pts_ins = pts_odom_raw.copy()
+        pts_ins[:, 2] += z_fix
+        m.insert(pts_ins, float(k) * 0.1, sensor_xy=(ox, oy), stabilize_attitude=True)
+        m.set_footprint(ox, oy, z_map if z_map is not None else zr, 0.12, float(k) * 0.1, normal=n_odom)
+
+        X, Y = m.cell_centers()
+        L = compute_traversability(m.h, p, sensor_xy=(ox, oy), X=X, Y=Y)
+        Xg, Yg, rx_g, ry_g = transform_xy_grid(T_gm, X, Y, ox, oy)
+        g.move_to(rx_g, ry_g)
+        lethal_slope = (L['cost'] >= 100) & (
+            (np.nan_to_num(L['slope_deg']) >= p.slope_critical_deg) | L['dropoff_lethal'])
+        g.update_from_local(Xg, Yg, L['terrain_cost'], lethal_mask=lethal_slope)
+
+    # Inspect final local cost mapped into true `map` coordinates AND persistent RollingCostGrid
+    X, Y = m.cell_centers()
+    L_end = compute_traversability(m.h, p, sensor_xy=(ox, oy), X=X, Y=Y)
+    cost_end = clamp_footprint_cost(L_end['cost'], X, Y, ox, oy, 0.20, 50)
+    Xg, Yg, _, _ = transform_xy_grid(T_gm, X, Y, ox, oy)
+
+    # 1) Open 1.6 m corridor between the bushes (|x_map| <= 0.80, y_map in [-3.0, +0.6]) has ZERO lethal cells!
+    corridor = (np.abs(Xg) <= 0.80) & (Yg >= -3.0) & (Yg <= 0.6) & (cost_end >= 0)
+    assert corridor.sum() > 400
+    assert int((cost_end[corridor] >= 100).sum()) == 0, (
+        f'wheelspin tore/ghosted {int((cost_end[corridor] >= 100).sum())} lethal cells across open corridor!')
+
+    # 2) Both real bushes remain lethal (100) at their true map positions (+-1.65, -2.2), never shifted +1.5 m!
+    for bx in (-1.65, 1.65):
+        bush_ring = (((Xg - bx) ** 2 + (Yg + 2.2) ** 2) <= 0.50 ** 2) & (((Xg - bx) ** 2 + (Yg + 2.2) ** 2) >= 0.30 ** 2)
+        assert (cost_end[bush_ring] == 100).any(), f'real bush at ({bx}, -2.2) lost during slip compensation'
+
+
+def test_far_field_lidar_and_clear_lethals_erase_ghost_wall_beyond_camera_cutoff(trav_cfg):
+    """Regression for Dec 10 hill Issue #1, Option B:
+    A stale confirmed-lethal (100) ghost wall sits at y = -2.4..-2.9 m (beyond the 2.0 m depth-camera
+    cutoff) across a flat open corridor while the robot stands at (0, 0).
+    1) Live 16-ch lidar rings at r = 1.71 m and r = 2.86 m clear BOTH `/ground` points on the outer
+       ring (`cost == 0` at r = 2.86 m) AND bridge the inter-ring gap in `RollingCostGrid` (`< 65`).
+    2) `RollingCostGrid.clear_lethals(keep_below=65)` wipes out-of-sight stale `>= 65`/`100` locks
+       while preserving previously explored `< 65` drivable trail memory back toward home."""
+    p, _ = _params_from_yaml(trav_cfg)
+    g = RollingCostGrid(length=80.0, resolution=0.20, max_cost=90, lethal_confirm_hits=4)
+    g.move_to(0.0, 0.0)
+
+    # Seed explored gentle trail at x = 20..25 m (cost = 18) + stale out-of-sight lock at x = 12 m (100)
+    # + ghost red wall across south opening x in [-1.5, 1.5], y in [-2.9, -2.2] (100, hits = 4)
+    xs_g = g.origin[0] + (np.arange(g.n) + 0.5) * g.res
+    ys_g = g.origin[1] + (np.arange(g.n) + 0.5) * g.res
+    Xg, Yg = np.meshgrid(xs_g, ys_g)
+    trail_m = (Xg >= 20.0) & (Xg <= 25.0) & (np.abs(Yg) <= 1.0)
+    stale_far_m = (Xg >= 11.5) & (Xg <= 12.5) & (np.abs(Yg) <= 1.0)
+    ghost_corridor_m = (np.abs(Xg) <= 1.2) & (Yg >= -2.85) & (Yg <= -2.25)
+    g.data[trail_m] = 18
+    g.data[stale_far_m] = 100
+    g.lethal_hits[stale_far_m] = 5
+    g.data[ghost_corridor_m] = 100
+    g.lethal_hits[ghost_corridor_m] = 5
+
+    # 1) Stationary robot at (0, 0): depth camera <= 1.95 m + 16-ch lidar out to 4.3 m on flat corridor
+    m = RollingElevationMap(length=8.0, resolution=p.resolution, alpha=1.0)
+    m.move_to(0.0, 0.0)
+    X, Y = m.cell_centers()
+    cam = np.hypot(X, Y) <= 1.95
+    m.insert(np.stack([X[cam], Y[cam], np.zeros(int(cam.sum()))], axis=1), 1.0)
+    lidar_pts = _raycast_16ch_lidar_heightfield(0.0, 0.0, 0.16, lambda x, y: np.zeros_like(x), max_r=4.3)
+    m.insert(lidar_pts, 1.0)
+
+    L = compute_traversability(m.h, p, sensor_xy=(0.0, 0.0), X=X, Y=Y)
+    # Outer 2.86 m lidar ring in south corridor has known free `cost == 0` -> publishes `/ground` raytrace points!
+    outer_south = (np.abs(X) <= 0.8) & (Y <= -2.6) & (Y >= -3.1) & (L['cost'] >= 0)
+    assert outer_south.sum() >= 20, 'outer 2.86 m lidar ring produced no known ground-clearing cells!'
+    assert (L['cost'][outer_south] == 0).all()
+
+    # Two updates of RollingCostGrid clear the inter-ring ghost wall (y = -2.25..-2.85) below lethal_cost (65)
+    g.update_from_local(X, Y, L['terrain_cost'], lethal_mask=(L['cost'] >= 100))
+    g.update_from_local(X, Y, L['terrain_cost'], lethal_mask=(L['cost'] >= 100))
+    assert (g.data[ghost_corridor_m] < 65).all(), (
+        f'inter-ring ghost wall beyond 2 m failed to clear in RollingCostGrid: max={g.data[ghost_corridor_m].max()}')
+    assert (g.lethal_hits[ghost_corridor_m] == 0).all()
+
+    # 2) Global reset service behavior (`clear_lethals(keep_below=65)`): clears out-of-sight 100s, keeps trail=18!
+    assert (g.data[stale_far_m] == 100).all()
+    g.clear_lethals(keep_below=65)
+    assert (g.data[stale_far_m] == -1).all() and (g.lethal_hits[stale_far_m] == 0).all()
+    assert (g.data[trail_m] == 18).all(), 'clear_lethals must preserve explored drivable trail memory (< 65)'

@@ -8,38 +8,60 @@
 coqui_survey:
   ros__parameters:
     use_sim_time: true
-    # --- coverage: continuous frontier exploration + fallback listening stations over the survey area
-    use_frontiers: true           # industry-standard frontier exploration with continuous on-the-fly handoff
+    # --- coverage: drive over all drivable ground of the survey area (frontiers into new ground, then
+    # coverage goals into mapped ground not yet in earshot), listening all the time; no fixed stations
     min_frontier_cells: 4         # ignore tiny 1-3 cell unknown speckles
     frontier_min_dist_m: 1.5      # ignore frontiers already inside immediate sensor radius
+    frontier_split_m: 3.0         # split wide/looping open-ground frontier contours into ~3 m directional segments
     frontier_handoff_m: 2.0       # preemptively switch to the next frontier before slowing down
     frontier_commit_m: 2.5        # drive at least this far, or frontier_commit_sec, toward a frontier before leaving it
     frontier_commit_sec: 8.0      # just because it has been seen (was: a new goal about every second)
     frontier_commit_bonus_m: 3.0  # frontiers near the one being driven to score this much better
     explore_listen_every_m: 8.0   # stop and listen after this much driving: only standing bearings give positions
+    listen_min_unheard_m2: 15.0   # ... but only where that hears this much ground not heard yet (none crossing heard ground)
+    frontier_resume_radius_m: 2.0 # after a listening stop, drive on to the frontier it was heading for (still within this)
+    frontier_switch_ratio: 0.5    # ... unless another goal is less than this share of its distance away
     frontier_size_weight: 0.15    # reward bigger unexplored openings
     frontier_heading_penalty_m: 3.5  # strongly prefer sweeping forward rather than bouncing back and forth
     whisper_bias_m: 5.0           # pull frontier exploration toward faint Tier-1 frog bearings
     trajectory_cover_step_m: 1.5  # sample driven trajectory for close-pass coverage
     moving_cover_radius_m: 3.5    # driving past only clears 3.5 m (frogs are silent ~60% of passes)
-    station_spacing_m: 6.0        # fallback grid of coverage stations (also tracks survey % progress)
-    cover_radius_m: 7.0           # a stationary listen covers cells this close
-    station_listen_sec: 4.0       # brief pause at fallback stations (robot also listens continuously while moving)
-    snap_search_m: 2.0            # move a station onto free ground up to this far
+    cover_radius_m: 7.0           # a stationary listen hears the ground this close
+    listen_stop_sec: 4.0          # stand and listen this long (after explore_listen_every_m of driving, at coverage goals,
+                                  # at a frontier whose far side stays unseen)
+    coverage_res_m: 0.5           # coverage map patch size: drivable / blocked / heard, kept for the whole mission
+    coverage_min_patches: 2       # smaller unheard islands are not worth a trip
+    coverage_size_weight_m: 0.3   # per m2 of unheard ground (up to 10 m2) a coverage goal scores this much better
+    coverage_snap_m: 1.0          # a coverage goal moves onto seen-free ground up to this far
+    coverage_fail_radius_m: 2.5   # unheard ground around a coverage goal Nav2 could not reach waits failed_retry_sec
+    frontier_attract_bonus_m: 4.0 # frontiers near a located frog still waiting for its photo score this much better
+    frontier_min_unheard_m2: 4.0  # a frontier is worth a trip only with this much unheard ground within cover_radius_m
+    frontier_gain_weight_m: 3.0   # ... and scores up to this much better for more of it (full bonus from 30 m2)
     failed_radius_m: 1.0
     failed_retry_sec: 90.0        # retry previously failed goals after approaching from a new angle
-    max_cooldown_resets: 2        # never abort mission just because all remaining stations fell into cooldown
+    failed_backoff_factor: 3.0    # ... each further failure near the same place waits this much longer (90, 270 s)
+    failed_max_attempts: 3        # ... and after this many it is dropped for the mission (steep hilltop frontiers)
+    failed_count_radius_m: 1.5    # failures within this of each other count as the same place
+    max_cooldown_resets: 2        # when only goals Nav2 could not reach are left, retry them this often before finishing
     # --- costmap reading (Nav2 global costmap, 0..100)
     costmap_topic: /global_costmap/costmap
     traversability_grid_topic: /terrain_traversability/grid
     odom_topic: /odom
     lethal_cost: 65               # >= this is treated as not drivable for goal selection
-    frontier_max_cost: 55         # keep frontier goals on gentle (<~16.5 deg) ground away from cliff lips
-    vantage_max_cost: 55          # keep camera stand-off goals on gentle ground away from steep embankments
+    frontier_max_cost: 55         # frontier goals ~0.1 m clear of the inscribed (lethal) band of obstacles and cliffs, and
+                                  # on gentle (<~18 deg) ground away from foothill borders
+    vantage_max_cost: 55          # camera viewpoints likewise
+    path_max_cost: 87             # a plan touching cells >= this is refused (unconfirmed steep slope / drop-off, 90 -> 88
+                                  # in Nav2); inflation Nav2 may pass (<= 86 at 0.15 m) and drivable slopes (<= 82) stay below
     max_unknown_path_m: 1.2       # reject NavfnPlanner shortcuts cutting across >1.2 m of unmapped (-1) voids
+    geofence_margin_m: 0.3        # survey_area is a geofence: plans leaving it by more are refused, a drive that does is
+                                  # stopped (beyond it the ground may be a void the lidar gets no return from)
+    fence_return_max_sec: 15.0    # once beyond the fence, drive back in with direct commands (no Nav2) for at most this
+    plan_fence_margin_m: 0.0      # planned paths must stay this close to the area; the rest of geofence_margin_m is
+                                  # slack for the controller cutting corners before a drive is stopped
     clearance_m: 0.18             # robot half-diagonal ~0.17 m + margin (generalizes to tighter paths)
-    terrain_cost_weight: 0.15     # penalize steep-slope vantages/frontiers so easy low-slope ground wins
-    path_slope_weight: 3.0        # weight Nav2 path cost by cell slope cost when ranking reachable goals
+    terrain_cost_weight: 0.15     # penalize goals inside obstacle inflation and on steep drivable slopes
+    path_slope_weight: 3.0        # weight Nav2 path length by cell cost (inflation) when ranking reachable goals
     # --- detection / two-tier acoustic tracking & triangulation
     min_detection_snr_db: 7.0     # quieter than this over the noise floor is not a call
     min_coherence: 0.85           # share of a call one direction explains; lower = two frogs at once, no position from it
@@ -110,8 +132,12 @@ coqui_survey:
     standoff_elevated_m: 2.2
     elevated_threshold_m: 0.8     # estimate this far above the robot's ground = perched frog
     vantage_angles: 16
-    vantage_extra_radii_m: [0.0, 0.5, 1.0, 2.0]
-    vantage_fallback_radii_m: [3.0, 4.5, 6.0, 8.0]  # safe known-free ridge/trail stand-off for mid-cliff/thicket frogs
+    vantage_extra_radii_m: [0.0, 0.5, 1.0, 1.6]   # beyond the standoff; with standoff_elevated_m, at most photo_max_range_m
+    photo_max_range_m: 4.0        # never photograph from farther (a 2 cm frog is ~8 px at 3 m): find a way or defer
+    approach_max_m: 8.0           # nothing mapped around the frog yet: drive to seen-free ground within this of it
+    approach_moves: 2             # ... at most this often per attempt, so the sensors map its surroundings
+    pending_photo_check_sec: 15.0 # a deferred photo is re-checked this often (or after 3 m of driving) while exploring
+    pending_photo_detour_m: 25.0  # ... and taken when a viewpoint is reachable by a path this short
     los_skip_end_m: 0.5
     los_cost: 99                  # only real obstacles block the view, not the inflated cost around them
     no_los_penalty: 10.0

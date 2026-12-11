@@ -94,6 +94,27 @@ def test_safety_monitor_aborts_on_stale_sensors():
     assert stale is not None and 'traversability' in stale
 
 
+def test_safety_monitor_ignores_zero_sim_clock_before_clock_arrives():
+    """Regression for Dec 10 abort (`stale_sensor: costmap (stale 12575.2s > 5.0s)`):
+    callbacks arriving before `/clock` DDS discovery report `t=0.0`, and `/clock` then jumps to
+    the Gazebo world's saved `<sim_time>` (~12575 s). Pre-clock `0.0` stamps must not poison
+    `sensor_stamps` or trigger an immediate abort when `/clock` initializes."""
+    mon = sr.SafetyMonitor({'sensor_stale_sec': 5.0})
+    mon.record_sensor('costmap', 0.0)
+    assert 'costmap' not in mon.sensor_stamps
+    assert mon.check_stale_sensors(0.0) is None
+
+    # Mission starts once /clock arrives at 12575.1 s and seeds the watchdog baseline
+    for name in ('imu', 'costmap', 'traversability', 'tf'):
+        mon.record_sensor(name, 12575.1)
+    assert mon.check_stale_sensors(12575.25) is None
+    # Still genuinely catches a dead costmap > 5.0 s after mission start
+    for name in ('imu', 'traversability', 'tf'):
+        mon.record_sensor(name, 12580.5)
+    stale = mon.check_stale_sensors(12580.5)
+    assert stale is not None and 'costmap' in stale
+
+
 def test_escape_maneuver_bounded_blocks_unknown_and_enforces_area(survey_cfg):
     """Regression for risky escape maneuver:
     - max distance <= 8 m (was 30 m!)
