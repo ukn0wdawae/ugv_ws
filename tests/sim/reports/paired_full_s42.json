@@ -1,0 +1,598 @@
+{
+  "seed": 42,
+  "search_seconds": 3600,
+  "trials": [
+    {
+      "world": "forest",
+      "mode": "analytical",
+      "run": "geometry_full_s42_forest_analytical",
+      "matched": 6,
+      "frogs": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "result": "area covered (2 m2 of drivable ground seen but not reachable)",
+      "duration_s": 1127.5,
+      "heard_pct": 99.7,
+      "home_dist_m": 0.25,
+      "returned_home": true,
+      "masks": 0,
+      "maps": 8980,
+      "terrain": {
+        "max_z": 3.535,
+        "grass_s": 0.0,
+        "mud_s": 0.0,
+        "water_s": 0.0,
+        "drowned": false
+      },
+      "mean_map_ms": 37.49,
+      "frogs_recorded": 6,
+      "visually_confirmed": 4,
+      "mean_err_xy_m": 0.2,
+      "max_err_xy_m": 0.72,
+      "unmatched_records": [],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_005",
+          "err_xy_m": 0.72,
+          "visual": true,
+          "mission_time_s": 536.2
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.12,
+          "visual": true,
+          "mission_time_s": 152.7
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.09,
+          "visual": false,
+          "mission_time_s": 92.0
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": "coqui_003",
+          "err_xy_m": 0.08,
+          "visual": false,
+          "mission_time_s": 394.5
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_004",
+          "err_xy_m": 0.06,
+          "visual": true,
+          "mission_time_s": 485.8
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.15,
+          "visual": true,
+          "mission_time_s": 616.7
+        }
+      ]
+    },
+    {
+      "world": "forest",
+      "mode": "semantic",
+      "run": "vision_full_s42_forest_semantic",
+      "matched": 6,
+      "frogs": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "result": "area covered",
+      "duration_s": 953.3,
+      "heard_pct": 100.0,
+      "home_dist_m": 0.28,
+      "returned_home": true,
+      "masks": 3743,
+      "maps": 7631,
+      "terrain": {
+        "max_z": 3.57,
+        "grass_s": 1.3,
+        "mud_s": 0.0,
+        "water_s": 0.0,
+        "drowned": false
+      },
+      "mean_map_ms": 39.16,
+      "frogs_recorded": 6,
+      "visually_confirmed": 4,
+      "mean_err_xy_m": 0.15,
+      "max_err_xy_m": 0.45,
+      "unmatched_records": [],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_004",
+          "err_xy_m": 0.02,
+          "visual": true,
+          "mission_time_s": 375.4
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_003",
+          "err_xy_m": 0.08,
+          "visual": true,
+          "mission_time_s": 192.2
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.05,
+          "visual": false,
+          "mission_time_s": 90.1
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.21,
+          "visual": false,
+          "mission_time_s": 151.6
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_005",
+          "err_xy_m": 0.12,
+          "visual": true,
+          "mission_time_s": 412.9
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.45,
+          "visual": true,
+          "mission_time_s": 512.1
+        }
+      ]
+    },
+    {
+      "world": "hill",
+      "mode": "analytical",
+      "run": "geometry_full_s42_hill_analytical",
+      "matched": 5,
+      "frogs": 6,
+      "precision": 0.833,
+      "recall": 0.833,
+      "result": "area covered (return home failed, 38.2 m from home)",
+      "duration_s": 2262.2,
+      "heard_pct": 100.0,
+      "home_dist_m": 38.18,
+      "returned_home": false,
+      "masks": 0,
+      "maps": 18088,
+      "terrain": {
+        "max_z": 13.079,
+        "grass_s": 1.2,
+        "mud_s": 0.0,
+        "water_s": 0.0,
+        "drowned": false
+      },
+      "mean_map_ms": 34.96,
+      "frogs_recorded": 6,
+      "visually_confirmed": 4,
+      "mean_err_xy_m": 0.77,
+      "max_err_xy_m": 1.26,
+      "unmatched_records": [
+        {
+          "id": "coqui_004",
+          "pos": [
+            -35.247,
+            -7.877,
+            8.042
+          ],
+          "nearest_true_m": 2.06
+        }
+      ],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.37,
+          "visual": true,
+          "mission_time_s": 100.6
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.55,
+          "visual": true,
+          "mission_time_s": 181.6
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_003",
+          "err_xy_m": 1.03,
+          "visual": false,
+          "mission_time_s": 333.4
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": null
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_005",
+          "err_xy_m": 1.26,
+          "visual": true,
+          "mission_time_s": 1037.4
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.65,
+          "visual": true,
+          "mission_time_s": 1178.2
+        }
+      ]
+    },
+    {
+      "world": "hill",
+      "mode": "semantic",
+      "run": "vision_full_s42_hill_semantic",
+      "matched": 6,
+      "frogs": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "result": "area covered (1 frogs heard but not located)",
+      "duration_s": 2395.5,
+      "heard_pct": 100.0,
+      "home_dist_m": 0.25,
+      "returned_home": true,
+      "masks": 9338,
+      "maps": 19129,
+      "terrain": {
+        "max_z": 13.139,
+        "grass_s": 0.0,
+        "mud_s": 0.0,
+        "water_s": 0.0,
+        "drowned": false
+      },
+      "mean_map_ms": 39.6,
+      "frogs_recorded": 6,
+      "visually_confirmed": 4,
+      "mean_err_xy_m": 0.8,
+      "max_err_xy_m": 1.89,
+      "unmatched_records": [],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.08,
+          "visual": true,
+          "mission_time_s": 77.8
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.35,
+          "visual": true,
+          "mission_time_s": 131.2
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_003",
+          "err_xy_m": 0.69,
+          "visual": false,
+          "mission_time_s": 285.5
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": "coqui_004",
+          "err_xy_m": 1.89,
+          "visual": false,
+          "mission_time_s": 483.7
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.74,
+          "visual": true,
+          "mission_time_s": 1482.8
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_005",
+          "err_xy_m": 1.03,
+          "visual": true,
+          "mission_time_s": 1026.5
+        }
+      ]
+    },
+    {
+      "world": "lake",
+      "mode": "analytical",
+      "run": "geometry_full_s42_lake_analytical",
+      "matched": 6,
+      "frogs": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "result": "aborted: capsized during navigation",
+      "duration_s": null,
+      "heard_pct": null,
+      "home_dist_m": null,
+      "returned_home": null,
+      "masks": 0,
+      "maps": 6513,
+      "terrain": {
+        "max_z": 5.924,
+        "grass_s": 0.0,
+        "mud_s": 37.9,
+        "water_s": 1.5,
+        "drowned": true
+      },
+      "mean_map_ms": 36.68,
+      "event_elapsed_s": 814.9,
+      "frogs_recorded": 6,
+      "visually_confirmed": 4,
+      "mean_err_xy_m": 0.59,
+      "max_err_xy_m": 1.38,
+      "unmatched_records": [],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_004",
+          "err_xy_m": 0.06,
+          "visual": true,
+          "mission_time_s": 329.8
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.16,
+          "visual": true,
+          "mission_time_s": 98.0
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.83,
+          "visual": true,
+          "mission_time_s": 166.2
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.86,
+          "visual": false,
+          "mission_time_s": 814.8
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_003",
+          "err_xy_m": 0.25,
+          "visual": false,
+          "mission_time_s": 304.8
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_005",
+          "err_xy_m": 1.38,
+          "visual": true,
+          "mission_time_s": 715.7
+        }
+      ]
+    },
+    {
+      "world": "lake",
+      "mode": "semantic",
+      "run": "vision_full_s42_lake_semantic",
+      "matched": 6,
+      "frogs": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "result": "area covered",
+      "duration_s": 1825.2,
+      "heard_pct": 100.0,
+      "home_dist_m": 0.28,
+      "returned_home": true,
+      "masks": 7187,
+      "maps": 14590,
+      "terrain": {
+        "max_z": 5.924,
+        "grass_s": 0.0,
+        "mud_s": 10.8,
+        "water_s": 0.0,
+        "drowned": false
+      },
+      "mean_map_ms": 39.24,
+      "frogs_recorded": 6,
+      "visually_confirmed": 6,
+      "mean_err_xy_m": 0.66,
+      "max_err_xy_m": 1.74,
+      "unmatched_records": [],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.19,
+          "visual": true,
+          "mission_time_s": 731.5
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.26,
+          "visual": true,
+          "mission_time_s": 136.0
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.46,
+          "visual": true,
+          "mission_time_s": 237.0
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": "coqui_004",
+          "err_xy_m": 1.13,
+          "visual": true,
+          "mission_time_s": 350.1
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_005",
+          "err_xy_m": 0.19,
+          "visual": true,
+          "mission_time_s": 705.1
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_003",
+          "err_xy_m": 1.74,
+          "visual": true,
+          "mission_time_s": 315.0
+        }
+      ]
+    },
+    {
+      "world": "park",
+      "mode": "analytical",
+      "run": "geometry_full_s42_park_analytical",
+      "matched": 6,
+      "frogs": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "result": "area covered",
+      "duration_s": 944.2,
+      "heard_pct": 100.0,
+      "home_dist_m": 0.26,
+      "returned_home": true,
+      "masks": 0,
+      "maps": 7578,
+      "terrain": {
+        "max_z": 3.04,
+        "grass_s": 0.0,
+        "mud_s": 0.0,
+        "water_s": 0.0,
+        "drowned": false
+      },
+      "mean_map_ms": 34.46,
+      "frogs_recorded": 6,
+      "visually_confirmed": 5,
+      "mean_err_xy_m": 0.24,
+      "max_err_xy_m": 0.46,
+      "unmatched_records": [],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_003",
+          "err_xy_m": 0.18,
+          "visual": true,
+          "mission_time_s": 158.7
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.22,
+          "visual": true,
+          "mission_time_s": 125.7
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_004",
+          "err_xy_m": 0.23,
+          "visual": true,
+          "mission_time_s": 314.9
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.46,
+          "visual": false,
+          "mission_time_s": 80.7
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_005",
+          "err_xy_m": 0.08,
+          "visual": true,
+          "mission_time_s": 513.9
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.29,
+          "visual": true,
+          "mission_time_s": 672.8
+        }
+      ]
+    },
+    {
+      "world": "park",
+      "mode": "semantic",
+      "run": "vision_full_s42_park_semantic",
+      "matched": 6,
+      "frogs": 6,
+      "precision": 1.0,
+      "recall": 1.0,
+      "result": "area covered",
+      "duration_s": 1277.9,
+      "heard_pct": 100.0,
+      "home_dist_m": 0.25,
+      "returned_home": true,
+      "masks": 4968,
+      "maps": 10219,
+      "terrain": {
+        "max_z": 3.04,
+        "grass_s": 0.0,
+        "mud_s": 0.0,
+        "water_s": 0.0,
+        "drowned": false
+      },
+      "mean_map_ms": 36.18,
+      "frogs_recorded": 6,
+      "visually_confirmed": 4,
+      "mean_err_xy_m": 0.35,
+      "max_err_xy_m": 0.78,
+      "unmatched_records": [],
+      "per_frog": [
+        {
+          "true_id": "coqui_01",
+          "found_as": "coqui_006",
+          "err_xy_m": 0.27,
+          "visual": true,
+          "mission_time_s": 836.9
+        },
+        {
+          "true_id": "coqui_02",
+          "found_as": "coqui_002",
+          "err_xy_m": 0.25,
+          "visual": true,
+          "mission_time_s": 117.7
+        },
+        {
+          "true_id": "coqui_03",
+          "found_as": "coqui_003",
+          "err_xy_m": 0.33,
+          "visual": true,
+          "mission_time_s": 163.6
+        },
+        {
+          "true_id": "coqui_04",
+          "found_as": "coqui_001",
+          "err_xy_m": 0.12,
+          "visual": false,
+          "mission_time_s": 77.4
+        },
+        {
+          "true_id": "coqui_05",
+          "found_as": "coqui_005",
+          "err_xy_m": 0.34,
+          "visual": false,
+          "mission_time_s": 712.7
+        },
+        {
+          "true_id": "coqui_06",
+          "found_as": "coqui_004",
+          "err_xy_m": 0.78,
+          "visual": true,
+          "mission_time_s": 515.4
+        }
+      ]
+    }
+  ]
+}
