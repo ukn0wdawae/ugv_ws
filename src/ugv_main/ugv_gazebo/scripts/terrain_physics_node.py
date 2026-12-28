@@ -367,6 +367,9 @@ def _run_ros_node():
 
             self.params = TerrainPhysicsParams(grass_radius_m=grass_r)
             self.pose_xyz = None
+            self.have_gt_odom = False
+            self.last_summary_s = None
+            self.max_z = -math.inf
             self.vel_xyz = (0.0, 0.0, 0.0)
             self.wz = 0.0
             self.last_zone = 'dry'
@@ -394,18 +397,15 @@ def _run_ros_node():
 
         def _on_gt_odom(self, msg: Odometry):
             p = msg.pose.pose.position
-            q = msg.pose.pose.orientation
+            self.have_gt_odom = True
             tw = msg.twist.twist
             self.pose_xyz = (float(p.x), float(p.y), float(p.z))
-            # Rotate body-frame linear velocity to world frame if needed; p3d publishes world-frame velocity
-            # in child_frame_id/frame_name=world, or body velocity depending on Gazebo version: rotate via yaw
-            # only if norm differs; actually p3d linear twist is already in world frame in Gazebo Classic!
-            _ = q
+            # This world's P3D plugin uses the world frame.
             self.vel_xyz = (float(tw.linear.x), float(tw.linear.y), float(tw.linear.z))
             self.wz = float(tw.angular.z)
 
         def _on_model_states(self, msg: ModelStates):
-            if self.pose_xyz is not None:
+            if self.have_gt_odom:
                 return  # prefer 25 Hz /ugv_gt_odom when active
             try:
                 idx = msg.name.index(self.robot_model)
@@ -500,6 +500,16 @@ def _run_ros_node():
             out_msg = String()
             out_msg.data = json.dumps(payload, separators=(',', ':'))
             self.pub_hazard.publish(out_msg)
+            # Keep independent simulation telemetry in the trial log. The
+            # controller never reads world-frame truth or the hazard topic.
+            self.max_z = max(self.max_z, z)
+            if self.last_summary_s is None or now_s - self.last_summary_s >= 10.0:
+                self.last_summary_s = now_s
+                self.get_logger().info(
+                    f'[terrain_summary] z={z:.3f} max_z={self.max_z:.3f} '
+                    f'grass_s={self.time_in_grass_s:.2f} mud_s={self.time_in_mud_s:.2f} '
+                    f'water_s={self.time_in_water_s:.2f} drowned={self.drowned}'
+                )
 
     rclpy.init()
     node = TerrainPhysicsNode()

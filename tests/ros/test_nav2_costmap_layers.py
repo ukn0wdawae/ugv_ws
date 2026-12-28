@@ -24,6 +24,7 @@ import time
 import numpy as np
 import yaml
 
+from ament_index_python.packages import get_package_prefix
 import rclpy
 from geometry_msgs.msg import TransformStamped
 from lifecycle_msgs.srv import ChangeState
@@ -78,11 +79,12 @@ def main():
     args = ap.parse_args()
 
     params_path = rewrite_for_standalone_costmap(args.nav2_params)
-    proc = subprocess.Popen(
-        ['ros2', 'run', 'nav2_costmap_2d', 'nav2_costmap_2d',
-         '--ros-args', '--params-file', params_path],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
+    # Own the node directly so cleanup cannot leave a child of ros2 run
+    # answering lifecycle calls in the next test.
+    binary = os.path.join(get_package_prefix('nav2_costmap_2d'), 'lib',
+                          'nav2_costmap_2d', 'nav2_costmap_2d')
+    proc = subprocess.Popen([binary, '--ros-args', '--params-file', params_path],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     rclpy.init()
     node = Node('test_nav2_costmap_layers')
     try:
@@ -202,6 +204,7 @@ def main():
             proc.wait(timeout=4)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait()
         if os.path.exists(params_path):
             os.remove(params_path)
 

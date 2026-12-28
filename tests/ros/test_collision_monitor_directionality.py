@@ -23,6 +23,7 @@ import time
 import numpy as np
 import yaml
 
+from ament_index_python.packages import get_package_prefix
 import rclpy
 from geometry_msgs.msg import Point32, PolygonStamped, TransformStamped, Twist
 from lifecycle_msgs.msg import Transition
@@ -71,11 +72,12 @@ def main():
     args = ap.parse_args()
 
     params_path, footprint_pts = rewrite_for_wall_time(args.nav2_params)
-    proc = subprocess.Popen(
-        ['ros2', 'run', 'nav2_collision_monitor', 'collision_monitor',
-         '--ros-args', '--params-file', params_path],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
+    # Own the node directly so cleanup cannot leave a child of ros2 run
+    # answering lifecycle calls in the next test.
+    binary = os.path.join(get_package_prefix('nav2_collision_monitor'), 'lib',
+                          'nav2_collision_monitor', 'collision_monitor')
+    proc = subprocess.Popen([binary, '--ros-args', '--params-file', params_path],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     rclpy.init()
     node = Node('test_collision_monitor_directionality')
     try:
@@ -182,6 +184,7 @@ def main():
             proc.wait(timeout=4.0)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait()
         if os.path.exists(params_path):
             os.remove(params_path)
 

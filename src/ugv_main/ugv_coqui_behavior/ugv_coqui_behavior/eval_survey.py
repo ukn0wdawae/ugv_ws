@@ -118,7 +118,6 @@ def main(argv=None):
     print('mission:', res['mission'])
     if a.json:
         json.dump(res, open(a.json, 'w'), indent=1)
-    return res
 
 
 if __name__ == '__main__':
