@@ -165,3 +165,19 @@ Each world mean uses only classes present in that world's validation masks. The 
 score uses a single confusion matrix across all four worlds. Thin grass and occluded
 vegetation remain weak points. Check the [validation examples](reports/sim_adaptation/sim_4world_qualitative.png)
 alongside the aggregate scores.
+
+### Closed-loop navigation
+
+The [four-world survey comparison](../tests/sim/reports/full_survey_comparison.md)
+measures what happened when the rover used the Gazebo FP16 model at seed 42.
+
+| Mode | Matched frogs | Visual confirmations | Returns home | Mean terrain map update |
+|---|---:|---:|---:|---:|
+| Geometry alone | 23/24 | 17 | 2/4 | 35.69 ms |
+| Geometry with SegFormer-B0 | 24/24 | 18 | 4/4 | 38.76 ms |
+
+The map timings exclude camera inference and projection. Both modes reached the
+Hill ridge. Only the semantic run completed the descent and returned home.
+At Lake, the analytical run entered water and capsized. The semantic run logged
+no water entry. Park took longer with fusion. These observations cover one
+layout per world and leave real-world water avoidance unverified.

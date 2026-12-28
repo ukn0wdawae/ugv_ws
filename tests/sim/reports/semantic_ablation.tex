@@ -1,0 +1,48 @@
+% Include with \input{semantic_ablation} in a document that loads booktabs.
+\subsection{Four-world semantic traversability ablation}
+\label{sec:semantic-ablation}
+
+In a follow-up experiment, we ran two GPS-denied surveys per Gazebo world.
+Both used LiDAR localization, identical initial poses and frog layouts,
+seed 42, and a 3,600\,s search budget. The analytical baseline estimated
+traversability from geometry. The second configuration also projected
+SegFormer-B0 predictions from the forward RGB-D camera into the terrain
+map. We evaluated each record against the nearest unmatched frog within
+2\,m in the horizontal plane. The rover estimated its own distance to home.
+
+\begin{table}[t]
+\centering
+\caption{Matched frogs out of six and final distance to home in metres.
+A denotes the analytical baseline and S includes semantic fusion.
+The analytical Lake mission aborted before homing.}
+\label{tab:semantic-surveys}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{Matches} & \multicolumn{2}{c}{Home (m)} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+World & A & S & A & S \\
+\midrule
+Forest & 6 & 6 & 0.25 & 0.28 \\
+Hill   & 5 & 6 & 38.18 & 0.25 \\
+Lake   & 6 & 6 & \textit{abort} & 0.28 \\
+Park   & 6 & 6 & 0.26 & 0.25 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:semantic-surveys} shows that both configurations found
+nearly all targets. The analytical rover confirmed 17 of its 23 matches
+visually and returned home twice. With semantic fusion it confirmed 18
+of 24 visually and returned home four times. Both Hill runs reached the
+upper ridge. The baseline failed on the descent, and one recorded frog
+fell 0.06\,m outside the matching radius. At Lake, the baseline entered
+water and capsized. With fusion the rover logged no water contact and
+spent 10.8\,s in mud, compared with 37.9\,s for the baseline.
+
+Mean terrain map update time increased from 35.69 to 38.76\,ms,
+excluding inference and projection. Of the two worlds where both
+missions returned home, fusion finished 174.2\,s earlier in Forest
+and 333.7\,s later in Park. These observations cover one fixed layout
+per world. Repeated trials across layouts are needed to estimate
+the reliability of the observed differences.

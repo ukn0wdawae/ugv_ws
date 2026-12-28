@@ -1,4 +1,7 @@
-# Four-world survey comparison
+# Four-world short survey checks
+
+See the [full survey comparison](full_survey_comparison.md) for the Hill descent,
+Lake water exposure and per-world return outcomes.
 
 The paired runs used seed 42, fixed frog and rover positions, LiDAR localization and
 30 simulated seconds of search. The rover could finish an active hunt and return home

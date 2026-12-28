@@ -1,6 +1,10 @@
 # Autonomous Off-Road UGV Navigation & 3D Acoustic Coquí Survey (`ugv_ws`)
 
-An end-to-end **ROS 2 Humble + Nav2 + Gazebo Classic 11** robotics stack for **GPS-denied autonomous exploration, 3D terrain traversability analysis, off-road navigation, and multi-microphone 3D acoustic wildlife localization** in unstructured outdoor environments — built using pure geometry, signal processing, filtering, and graph search (no machine learning or prior maps).
+An end-to-end **ROS 2 Humble + Nav2 + Gazebo Classic 11** robotics stack for **GPS-denied autonomous exploration, 3D terrain traversability analysis, off-road navigation, and multi-microphone 3D acoustic wildlife localization** in unstructured outdoor environments. By default the rover combines geometry, signal processing, filtering and graph search without a prior map.
+
+[Optional semantic traversability](offroad_traversability_ml/README.md) adds a local SegFormer-B0 TensorRT model to the elevation map. The [real-data benchmark](offroad_traversability_ml/reports/edge_benchmark/benchmark_report.md) and the [four-world Gazebo validation](offroad_traversability_ml/reports/sim_adaptation/sim_adaptation_report.md) use separate checkpoints. After building the simulation engine, add `--semantic` to `docker/run_coqui_survey_trial.sh` after its six positional arguments. The launch equivalent is `semantic_enabled:=true`.
+
+In [eight full surveys at seed 42](tests/sim/reports/full_survey_comparison.md), the rover matched 24 of 24 frogs and returned home in all four worlds with semantic fusion. Geometry alone matched 23 of 24 and returned home in two worlds. Its Hill descent failed and the rover capsized at Lake. Each comparison covers one fixed simulated layout.
 
 > **Upstream Base Repository**: This workspace was originally cloned from [**waveshareteam/ugv_ws**](https://github.com/waveshareteam/ugv_ws). See the upstream repository for stock Waveshare **UGV Rover / UGV Beast / RaspRover** hardware bringup, ESP32 sub-controller serial drivers (`ugv_base_node`, `ugv_bringup`), AprilTag demos (`ugv_vision`), and web/chat utilities (`ugv_web_app`, `ugv_chat_ai`). **This README documents the custom robot platform (`ugv_pro_audio`), outdoor simulation worlds, 3D acoustic pipeline, GPS-denied LiDAR localization, 3D terrain traversability, slope-safe navigation, autonomous Coquí survey behavior, Docker isolation, and regression test framework built on top of that base.**
 
@@ -105,7 +109,7 @@ Defined in `src/ugv_main/ugv_gazebo/models/ugv_pro_audio/model.sdf` and `src/ugv
 | **5-Capsule 3D Microphone Array** | `audio_array_base_link` (`z = +11.5 cm`) with 4 planar capsules (`±9.5 cm × ±7.5 cm`) plus an elevated top-center capsule (`-6.5 cm, 0, +4.0 cm`) breaking planar elevation ambiguity for full 3D azimuth + elevation DOA. |
 | **16-Channel 360° 3D LiDAR** | `lidar_3d_link` publishing `sensor_msgs/PointCloud2` on `/scan_cloud` at `10 Hz` (`360 × 16` samples, `±16°` vertical FOV, `0.22–30.0 m` range, `8 mm` Gaussian noise). |
 | **2-Axis Pan-Tilt Camera Turret** | Revolute pan (`±180°`) and tilt (`-37°..+90°`) turret carrying a `640×480` RGB camera (`/pt_camera/image_raw`). Driven by `pt_camera_controller`, which only dispatches `JointTrajectory` updates when pan/tilt changes so `ODEJoint::SetPosition` never perturbs wheel-ground contact while driving. |
-| **Forward RGB-D Camera** | `320×240` depth camera (`3d_camera_link`) with `<far>30.0</far>` matched to the 3D LiDAR range — fixing a Gazebo Classic OGRE render-target bug where a `5 m` depth clip plane leaked fake `4.75 m` walls into `gpu_ray` LiDAR scans. |
+| **Forward RGB-D Camera** | `640×480` depth camera (`3d_camera_link`) with `<far>30.0</far>` matched to the 3D LiDAR range — fixing a Gazebo Classic OGRE render-target bug where a `5 m` depth clip plane leaked fake `4.75 m` walls into `gpu_ray` LiDAR scans. |
 | **Noisy 6-Axis MEMS IMU** | `50 Hz` gyroscope and accelerometer on `/imu/raw` with Gaussian white noise and `300 s` bias random walk, fused by `imu_filter_madgwick` into `/imu`. |
 
 ---
@@ -114,13 +118,13 @@ Defined in `src/ugv_main/ugv_gazebo/models/ugv_pro_audio/model.sdf` and `src/ugv
 
 ### Custom Worlds (`src/ugv_main/ugv_gazebo/worlds/`)
 
-The survey loads the three `*_coqui_survey.world` files (`forest`, `hill`, `park`); every world except those and their base `forest.world` is in `worlds/legacy_code/`.
+The survey loads four `*_coqui_survey.world` files for Forest, Hill, Park and Lake.
 
 - **`forest.world` / `forest_coqui_survey.world`**: Dense forest (`100 m × 50 m`, El Yunque GPS reference, `32 m × 30 m` primary survey box) with rolling dirt terrain, winding trails, 100+ pine trees (`pine_1..5`), dense pine bushes (`bush_pine*`), fallen logs, and 260+ tall-grass tufts (`altaniv*`).
   - **Simulator Physics Repairs**: Original forest trail meshes had `4–9 cm` sharp step lips (lethal cliffs for `8 cm` wheels) and rock-solid collision meshes on grass tufts that capsized the rover. We built `forest_terrain_traversable`, stripped non-physical grass collisions across worlds, removed invisible collision pillars on `coqui_frog/model.sdf`, and tuned physics to `500 Hz` (`max_step_size = 0.002 s`) — taking closed-loop forest drive trials from **8/24 → 24/24**.
 - **`hill.world` / `hill_coqui_survey.world`**: Mountain switchback road climbing **+11 m** vertically (`z ~ 2.4 m` to `13.0 m`, `10°–22°` grades) lined with boulders (`roca3`), dry trees (`tree_8`, `arbol3_dry`, `arbol5`), dry bushes (`dry_bush`, `arbusto3_dry`), and ridge plateaus.
 - **`park.world` / `park_coqui_survey.world`**: Manicured park (`36.5 m × 36.0 m` survey box) with paved walkways (`camino_parque`), lawns (`parque`), upright trees (`tree_8`), sprawling multi-stem shrub thickets (`arbolpartes4`), wooden picnic tables (`garden_table`), park benches (`bench`), street lamps (`lamp`), and trash bins (`trash_bin_1`) at `500 Hz` physics (with legacy stray falling mesh `Untitled2` removed).
-- **`lake.world` / `lake_coqui.world`**: Sloped/slippery lakeshore worlds, plus compact `*_tagged.world` variants in `legacy_code/`.
+- **`lake_coqui_survey.world`** includes a meadow, deep water and five shoreline mud patches. Its paired label scene is `lake_tagged_survey.world`.
 
 ### 3D Terrain- & Habitat-Aware Frog Randomization
 
