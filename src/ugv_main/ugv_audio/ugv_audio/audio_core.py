@@ -389,11 +389,13 @@ def _scene_prefix(world_name: str) -> str:
         return 'hill'
     if 'park' in w:
         return 'park'
+    if 'lake' in w or 'lago' in w:
+        return 'lake'
     return ''
 
 
 def ground_elevation_z(world_name: str, x: float, y: float, fallback_z: float = 0.0) -> float:
-    """Return exact bilinearly interpolated terrain mesh elevation `z(x, y)` for `forest`, `hill`, or `park`."""
+    """Return exact bilinearly interpolated terrain mesh elevation `z(x, y)` for `forest`, `hill`, `park`, or `lake`."""
     scenes = load_world_scenes()
     pref = _scene_prefix(world_name)
     if not pref or f'{pref}_grid_z' not in scenes:
@@ -598,7 +600,9 @@ def _randomize_with_scene(out: dict, pref: str, scenes: dict, rng: np.random.Gen
                     chosen = {
                         'pos': [round(px, 3), round(py, 3), round(pz, 3)],
                         'habitat': ('open park lawn' if pref == 'park'
-                                    else ('open forest glade' if pref == 'forest' else 'open hillside trail')),
+                                    else ('open forest glade' if pref == 'forest'
+                                          else ('open lakeshore meadow' if pref == 'lake'
+                                                else 'open hillside trail'))),
                         'attenuation': round(float(rng.uniform(0.95, 1.00)), 3),
                     }
                     break
@@ -651,6 +655,8 @@ def randomize_truth_scenario(truth_doc: dict, seed: int, survey_area=None,
         survey_area = [-39.0, 48.0, -16.5, 16.5]
     elif survey_area is None and pref == 'park':
         survey_area = [12.0, 48.5, -18.5, 17.5]
+    elif survey_area is None and pref == 'lake':
+        survey_area = [-28.5, 21.0, -20.5, 15.5]
 
     bounds = None
     if survey_area is not None and len(survey_area) == 4:

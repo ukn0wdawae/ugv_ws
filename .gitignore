@@ -17,3 +17,16 @@ tests/results/
 poster/
 *.egg-info/
 paper/
+/datasets/
+/.venv_ml/
+offroad_traversability_ml/checkpoints/
+offroad_traversability_ml/engines/
+offroad_traversability_ml/outputs/
+*.onnx
+*.engine
+*.trt
+*.pth
+*.pt
+*.ckpt
+*.zip
+*.tar.gz

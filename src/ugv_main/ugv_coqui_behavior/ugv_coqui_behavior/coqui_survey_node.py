@@ -253,6 +253,7 @@ class CoquiSurveyNode(Node):
 
         # latest sensor data (written by callbacks, read by the mission thread)
         self.grid_msg = None
+        self.trav_grid_msg = None
         self.obs_grid_msg = None
         self.imu_slope = None       # latest sr.imu_slope_info() dict
         self.imu_wx = 0.0
@@ -302,7 +303,9 @@ class CoquiSurveyNode(Node):
         self.moving_listened = []   # moving pass samples (narrower moving_cover_radius_m)
         self.cov = None             # sp.CoverageMap of the survey area (created at START)
         self._cov_seen = (0, 0)     # how many of listened / moving_listened are marked heard in self.cov
-        self.pending_photos = []    # frogs located whose photo waits for a reachable viewpoint (see defer_photo)
+        self.pending_book = sp.PendingPhotoBook()
+        self.pending_photos = self.pending_book.entries   # frogs located whose photo waits for a reachable viewpoint
+        self.frontier_stalls = sp.FrontierStallTracker()
         self.plan_rejects = {}      # why plan_length refused goals since the last report: planner/endpoint/geofence/...
         # failed goals: cooldown failed_retry_sec, x failed_backoff_factor on each repeat, dropped after max attempts
         self.failures = sp.FailureBook(c['failed_retry_sec'], c['failed_backoff_factor'], c['failed_max_attempts'],
@@ -376,7 +379,8 @@ class CoquiSurveyNode(Node):
         self.grid_msg = msg
         self.safety.record_sensor('costmap', self.now())
 
-    def _trav_grid_cb(self, _msg):
+    def _trav_grid_cb(self, msg):
+        self.trav_grid_msg = msg
         self.safety.record_sensor('traversability', self.now())
 
     def _obs_grid_cb(self, msg):
@@ -753,26 +757,23 @@ class CoquiSurveyNode(Node):
         self.plan_rejects[why] = self.plan_rejects.get(why, 0) + 1
         return None
 
-    def best_reachable(self, candidates, extra_cost=None, fast_accept=False, max_checks=None):
-        """candidates: [(x, y, ...)] in preference order. Plans to the first `max_checks` (default
-        `plan_check_max`) and returns (candidate, path_len) with the lowest (rank + path) cost, or (None, None).
-        When fast_accept=True (continuous frontier exploration), accept the first candidate whose
-        planned path is flat and close to straight-line distance instead of making extra RPC round-trips."""
+    def best_reachable(self, candidates, extra_cost=None, fast_accept=False, max_checks=None,
+                       first_reachable=False):
+        """candidates: [(x, y, ...)] in preference order. Plans to up to `max_checks` (default
+        `plan_check_max`) and returns (candidate, path_len) with the lowest `(L + extra_cost)`, or
+        (None, None). When `first_reachable=True` (priority-ordered return-home staging), returns the
+        first plannable candidate. When `fast_accept=True`, early-accepts ONLY when the current best
+        cannot be beaten by any remaining candidate under the Euclidean lower bound (eliminating H12
+        frontier ping-ponging)."""
         p = self.pose(quiet=True) if fast_accept else None
         limit = int(self.cfg['plan_check_max']) if max_checks is None else int(max_checks)
-        best, best_cost = None, None
-        for rank, cand in enumerate(candidates[:limit]):
-            L = self.plan_length(cand[0], cand[1])
-            if L is None:
-                continue
-            if fast_accept and p is not None:
-                straight = math.hypot(cand[0] - p[0], cand[1] - p[1])
-                if L <= 1.25 * straight + 0.8:
-                    return cand, L
-            cost = L + (extra_cost(cand, rank) if extra_cost else 0.0)
-            if best_cost is None or cost < best_cost:
-                best, best_cost = (cand, L), cost
-        return best if best else (None, None)
+        return sp.select_best_reachable(
+            candidates, self.plan_length,
+            robot_xy=None if p is None else (p[0], p[1]),
+            extra_cost=extra_cost,
+            fast_accept=fast_accept,
+            max_checks=limit,
+            first_reachable=first_reachable)
 
     def _active_failed(self):
         return self.failures.active(self.now())
@@ -1143,12 +1144,16 @@ class CoquiSurveyNode(Node):
                     break
 
                 obs_msg = self.obs_grid_msg
+                trav_msg = self.trav_grid_msg
                 obs_grid = sp.Grid.from_msg(obs_msg) if obs_msg is not None else None
-                obs_frame = obs_msg.header.frame_id if obs_msg is not None else self.gf
+                obs_frame = (obs_msg.header.frame_id if obs_msg is not None
+                             else (trav_msg.header.frame_id if trav_msg is not None else self.gf))
+                trav_grid = (sp.Grid.from_msg(trav_msg)
+                             if (trav_msg is not None and trav_msg.header.frame_id == obs_frame) else None)
                 p_obs = self.pose_in_frame(obs_frame, quiet=True) if obs_frame != self.gf else p_map
                 obs_to_map = None
                 if p_obs is None:
-                    p_obs, obs_grid, obs_frame = p_map, None, self.gf
+                    p_obs, obs_grid, trav_grid, obs_frame = p_map, None, None, self.gf
                 elif obs_frame != self.gf:
                     try:
                         tfm_om = self.tf.lookup_transform(self.gf, obs_frame, Time())
@@ -1191,7 +1196,7 @@ class CoquiSurveyNode(Node):
                         vx, wz, drive_sign, dbg = sr.choose_descent_cmd(
                             sinfo, (p_obs[0], p_obs[1], p_obs[3]), obs_grid,
                             prev_sign=drive_sign, prev_wz=prev_wz, cfg=self.cfg,
-                            survey_area=area_arg, obs_to_map=obs_to_map)
+                            survey_area=area_arg, obs_to_map=obs_to_map, terrain_grid=trav_grid)
                         if dbg.get('blocked'):
                             if blocked_since is None:
                                 blocked_since = now_t
@@ -1421,13 +1426,13 @@ class CoquiSurveyNode(Node):
                 (p[0], p[1]), (self.home[0], self.home[1]), breadcrumbs, self.grid(), self.cfg,
                 failed=home_failed)
             self.plan_rejects = {}
-            goal, _ = self.best_reachable(cands, max_checks=14)
+            goal, _ = self.best_reachable(cands, max_checks=14, first_reachable=True)
             if goal is None:
                 self.clear_costmaps(include_global=False)
                 cands = sp.next_home_waypoints(
                     (p[0], p[1]), (self.home[0], self.home[1]), breadcrumbs, self.grid(), self.cfg,
                     failed=home_failed)
-                goal, _ = self.best_reachable(cands, max_checks=14)
+                goal, _ = self.best_reachable(cands, max_checks=14, first_reachable=True)
             if goal is None and not global_cleared:
                 # obstacle marks the global costmap keeps from far away (vegetation seen at 4-5 m, misregistered
                 # ground) can wall off the way back; forget them once (real obstacles are re-marked within 5 m)
@@ -1435,22 +1440,25 @@ class CoquiSurveyNode(Node):
                 self.store.log_event('home_stuck', t=round(self.now(), 1), at=[round(p[0], 2), round(p[1], 2)],
                                      candidates=len(cands), why=self.plan_rejects)
                 global_cleared = True
+                home_failed.clear()
                 self.clear_costmaps(include_global=True)
                 self.sleep(2.0)
                 cands = sp.next_home_waypoints(
                     (p[0], p[1]), (self.home[0], self.home[1]), breadcrumbs, self.grid(), self.cfg,
                     failed=home_failed)
-                goal, _ = self.best_reachable(cands, max_checks=14)
+                goal, _ = self.best_reachable(cands, max_checks=14, first_reachable=True)
             if goal is None:
                 self.store.log_event('home_failed', t=round(self.now(), 1), at=[round(p[0], 2), round(p[1], 2)],
                                      why=self.plan_rejects)
                 break
-            is_final = math.hypot(goal[0] - self.home[0], goal[1] - self.home[1]) < 0.5
+            is_final = math.hypot(goal[0] - self.home[0], goal[1] - self.home[1]) <= tol
             yaw = self.home[3] if is_final else math.atan2(goal[1] - p[1], goal[0] - p[0])
             home_start = (p[0], p[1])
             res = self.navigate(goal[0], goal[1], yaw, 'home' if is_final else f'home stage {stage + 1}')
             if res != 'SUCCEEDED':
                 home_failed.append(goal)
+                if self.nav_fail_streak >= 3:
+                    self.unstick_escape(target_xy=(self.home[0], self.home[1]))
             elif not is_final:
                 home_failed.append(home_start)
         p = self.pose(quiet=True)
@@ -1571,7 +1579,8 @@ class CoquiSurveyNode(Node):
                                         weak_rays=self._weak_rays(), coverage=self.cov,
                                         useful_radius=self.cfg['cover_radius_m'], known=self.known,
                                         prev_goal=self._explore_goal,
-                                        attractors=[e['pos'][:2] for e in self.pending_photos])
+                                        attractors=[e['pos'][:2] for e in self.pending_photos],
+                                        stall_tracker=self.frontier_stalls, now=now)
             cands += [(score, xy, 'frontier') for score, xy, _ in fr]
         cv = sp.coverage_goals((p[0], p[1]), p[3], self.cov, grid, now, self.cfg, known=self.known,
                                breadcrumbs=self.good_spots)
@@ -1626,19 +1635,26 @@ class CoquiSurveyNode(Node):
         self.update_coverage(grid)
         failed = self._active_failed()
         cands = self.exploration_goals(p, grid, failed)
-        if self._resume_goal is not None:   # back from a listening stop: drive on to the same frontier
-            cands = sp.resume_first(cands, (p[0], p[1]), self._resume_goal,
-                                    float(self.cfg['frontier_resume_radius_m']), float(self.cfg['frontier_switch_ratio']))
+        resume_goal = self._resume_goal
+        resumed_active = False
+        if resume_goal is not None:   # back from a listening stop: drive on to the same frontier
+            res_r = float(self.cfg['frontier_resume_radius_m'])
+            cands = sp.resume_first(cands, (p[0], p[1]), resume_goal,
+                                    res_r, float(self.cfg['frontier_switch_ratio']))
             self._resume_goal = None
+            resumed_active = bool(cands and cands[0][2] == 'frontier'
+                                  and math.hypot(cands[0][0] - resume_goal[0], cands[0][1] - resume_goal[1]) <= res_r)
         if not cands:
             now = self.now()
-            if (self.failures.retryable(now) or self.cov.any_unreachable(now)) and \
+            if (self.failures.retryable(now) or self.cov.any_unreachable(now)
+                    or self.frontier_stalls.retryable(now)) and \
                     self.cooldown_resets < int(self.cfg.get('max_cooldown_resets', 2)):
                 # what is left was unreachable a while ago: the costmap may have changed since, try it once more
                 # (places that failed failed_max_attempts times stay dropped)
                 self.cooldown_resets += 1
                 self.failures.reset()
                 self.cov.clear_unreachable()
+                self.frontier_stalls.reset()
                 self.get_logger().warn(f'only ground Nav2 could not reach is left: trying it again '
                                        f'({self.cooldown_resets}/{self.cfg["max_cooldown_resets"]})')
                 self.clear_costmaps(include_global=False)
@@ -1651,8 +1667,15 @@ class CoquiSurveyNode(Node):
                 return True
             return False
 
-        goal, L = self.best_reachable(cands, fast_accept=True)
+        now_pick = self.now()
+        committed = resume_goal if resumed_active else self._explore_goal
+        extra_fn = (lambda c, rank: sp.explore_goal_extra_cost(
+            c, rank, committed, (p[0], p[1]), self.cfg,
+            resumed=resumed_active, stall_tracker=self.frontier_stalls, now=now_pick))
+        goal, L = self.best_reachable(cands, extra_cost=extra_fn, fast_accept=True)
         if goal is None:
+            self._explore_goal = None
+            self._resume_goal = None
             self._cancel_active_nav()
             if self.cfg['slope_recovery_enabled'] and self.slope_detector.is_steep():
                 if self.slope_descent(reason='boxed_in_on_slope'):
@@ -1677,6 +1700,9 @@ class CoquiSurveyNode(Node):
             return True
 
         kind = goal[2]
+        mapped_before = self.cov.known_area_m2()
+        heard_before = self.cov.heard_area_m2()
+        start_xy = (p[0], p[1])
         self.set_state('EXPLORE', mode=kind, goal=[round(goal[0], 1), round(goal[1], 1)], path_m=round(L, 1),
                        heard_pct=round(self.cov.heard_pct()))
         yaw = math.atan2(goal[1] - p[1], goal[0] - p[0])
@@ -1688,7 +1714,19 @@ class CoquiSurveyNode(Node):
         if res == 'LISTEN':   # it has been driving for a while: stand and listen (the only bearings good for positions)
             self.listen_stop()
             if kind == 'frontier':
-                self._resume_goal = (goal[0], goal[1])
+                if self.pending_call is not None:
+                    self._resume_goal = (goal[0], goal[1])
+                    return True
+                self.update_coverage(self.grid())
+                p_end = self.pose(quiet=True) or p
+                _, cooled = self.frontier_stalls.record_attempt(
+                    goal[:2], start_xy, (p_end[0], p_end[1]), res,
+                    self.cov.known_area_m2() - mapped_before, self.cov.heard_area_m2() - heard_before, self.now())
+                if cooled:
+                    self._explore_goal = None
+                    self._resume_goal = None
+                else:
+                    self._resume_goal = (goal[0], goal[1])
             return True
         if kind == 'frontier' and res in ('HANDOFF', 'SUCCEEDED') and self.frontier_unseeable(goal):
             # at the frontier and the ground past it is still unseen (a hollow, the far side of a bush, the edge
@@ -1696,7 +1734,24 @@ class CoquiSurveyNode(Node):
             # around it and the frontier stops being worth another trip
             self._cancel_active_nav()
             self.listen_stop()
+            if self.pending_call is not None:
+                return True
+            self.update_coverage(self.grid())
+            p_end = self.pose(quiet=True) or p
+            _, cooled = self.frontier_stalls.record_attempt(
+                goal[:2], start_xy, (p_end[0], p_end[1]), res,
+                self.cov.known_area_m2() - mapped_before, self.cov.heard_area_m2() - heard_before, self.now())
+            if cooled:
+                self._explore_goal = None
             return True
+        if kind == 'frontier':
+            self.update_coverage(self.grid())
+            p_end = self.pose(quiet=True) or p
+            _, cooled = self.frontier_stalls.record_attempt(
+                goal[:2], start_xy, (p_end[0], p_end[1]), res,
+                self.cov.known_area_m2() - mapped_before, self.cov.heard_area_m2() - heard_before, self.now())
+            if cooled:
+                self._explore_goal = None
         if res == 'HANDOFF':
             return True
         if res == 'SUCCEEDED':
@@ -1706,6 +1761,7 @@ class CoquiSurveyNode(Node):
                 self.listen_stop()
         else:
             self._explore_goal = None
+            self._resume_goal = None
             self._goal_failed(goal[:2], kind)
             self.store.log_event('goal_failed', mode=kind, goal=[round(goal[0], 2), round(goal[1], 2)], result=res)
         return True
@@ -1971,48 +2027,43 @@ class CoquiSurveyNode(Node):
     def defer_photo(self, tracker, steps, hunt_s, entry=None):
         """Keep a located frog for a later photo. It is masked like a recorded frog (its calls start no hunt) and pulls
         exploration toward it; try_pending_photos takes the photo once a viewpoint is reachable."""
-        tri = tracker.triangulate()
         p = self.pose(quiet=True)
-        if entry is None:
-            entry = {'tracker': tracker, 'steps': steps, 'hunt_s': hunt_s, 'attempts': 0,
-                     'known': {'id': f'photo_pending_{len(self.pending_photos) + 1}', 'pos': list(tri['pos']),
-                               'source_level_db': tri.get('source_level_db'), 'visually_confirmed': False,
-                               'photo_pending': True}}
-            self.pending_photos.append(entry)
-        entry['pos'] = list(tri['pos'])
-        entry['known']['pos'] = list(tri['pos'])
-        entry['attempts'] += 1
-        entry['t_try'] = self.now()
-        entry['xy_try'] = (p[0], p[1]) if p is not None else (float('nan'), float('nan'))
-        if all(k is not entry['known'] for k in self.known):
-            self.known.append(entry['known'])
-        self.store.log_event('photo_deferred', t=round(self.now(), 1), pos=[round(v, 2) for v in tri['pos']],
+        pose_xy = (p[0], p[1]) if p is not None else None
+        entry = self.pending_book.defer(tracker, steps, hunt_s, self.now(), pose_xy, self.known, entry=entry)
+        self.store.log_event('photo_deferred', t=round(self.now(), 1), pos=[round(v, 2) for v in entry['pos']],
                              attempts=entry['attempts'])
         self.publish_markers()
 
     def _release_pending(self, entry):
         """Take a pending frog out of self.known (so its calls reach the viewpoint listening) and out of the list."""
-        self.known = [k for k in self.known if k is not entry['known']]
-        self.pending_photos = [e for e in self.pending_photos if e is not entry]
+        self.pending_book.release(entry, self.known)
 
     def visit_pending(self, entry, approach=True):
         """Try to photograph a pending frog now. Returns True when it was recorded or rejected (no longer pending)."""
-        self._release_pending(entry)
-        tracker = entry['tracker']
-        vantage, los = self.reach_viewpoint(tracker, approach=approach)
-        if vantage is None:
-            self.defer_photo(tracker, entry['steps'], entry['hunt_s'], entry=entry)
-            return False
-        status, why = self.photograph_and_record(tracker, vantage, los, entry['steps'], entry['hunt_s'])
-        if status == 'recorded':
-            self.leads.resolve_near(self.store.frogs[-1]['pos'], self.cfg['known_frog_radius_m'])
-        else:
-            tri = tracker.triangulate()
-            if why in ('photo_contradicts_open_ground', 'unseen_and_not_heard_at_the_viewpoint'):
-                self.rejected_fixes.append(tuple(tri['pos']))
-            self._not_located(tracker.anchor, tracker, tri, f'rejected ({why})')
-        self.store.set_unresolved(self.leads.records())
-        return True
+        self.pending_book.unmask(entry, self.known)
+        finalized = False
+        try:
+            tracker = entry['tracker']
+            vantage, los = self.reach_viewpoint(tracker, approach=approach)
+            if vantage is None:
+                self.defer_photo(tracker, entry['steps'], entry['hunt_s'], entry=entry)
+                finalized = True
+                return False
+            self.pending_book.release(entry, self.known)
+            status, why = self.photograph_and_record(tracker, vantage, los, entry['steps'], entry['hunt_s'])
+            finalized = True
+            if status == 'recorded':
+                self.leads.resolve_near(self.store.frogs[-1]['pos'], self.cfg['known_frog_radius_m'])
+            else:
+                tri = tracker.triangulate()
+                if why in ('photo_contradicts_open_ground', 'unseen_and_not_heard_at_the_viewpoint'):
+                    self.rejected_fixes.append(tuple(tri['pos']))
+                self._not_located(tracker.anchor, tracker, tri, f'rejected ({why})')
+            self.store.set_unresolved(self.leads.records())
+            return True
+        finally:
+            if not finalized:
+                self.pending_book.ensure_masked(entry, self.known)
 
     def try_pending_photos(self, p):
         """While exploring: photograph a pending frog as soon as a viewpoint within range is reachable by a path of at
@@ -2135,9 +2186,11 @@ class CoquiSurveyNode(Node):
         """(x, y, z, kind) to aim at and to record. A frog that is not clearly perched sits on the ground the robot
         measured there; the array's own height estimate is off by decimetres."""
         est = tri['pos']
-        p = self.pose()
+        p = self.pose(quiet=True)
         g = self.ground_z(est[0], est[1])
-        kind = sp.classify_frog_height(est[2], g, p[2], self.cfg['elevated_threshold_m'])
+        home = getattr(self, 'home', None)
+        robot_z = p[2] if p is not None else (g if g is not None else (home[2] if home is not None else est[2]))
+        kind = sp.classify_frog_height(est[2], g, robot_z, self.cfg['elevated_threshold_m'])
         z = est[2] if kind == 'elevated' or g is None else g + 0.05
         return float(est[0]), float(est[1]), float(z), kind
 
@@ -2218,7 +2271,8 @@ class CoquiSurveyNode(Node):
         """Save the frog if it was seen, or heard well enough. Returns (recorded, why)."""
         found, img, bbox, est, kind = (shot[k] for k in ('found', 'img', 'bbox', 'est', 'kind'))
         st = tracker.triangulate()
-        p = self.pose()
+        p = self.pose(quiet=True)
+        ear_only_flush = (img is None and str(vantage).startswith('not reached'))
         accept, accept_reason = sp.should_accept_record(st, found, vantage, vantage_los, self.grid(), self.cfg,
                                                         heard_near=heard_near, height_class=kind)
         if accept and not found and str(vantage).startswith('not reached'):
@@ -2230,7 +2284,8 @@ class CoquiSurveyNode(Node):
             self.store.log_event('frog_rejected', reason=accept_reason,
                                  est=[round(float(v), 3) for v in est], vantage=vantage, los=vantage_los)
             self.publish_markers(aim=None)
-            self.point_camera(0.0, 0.0)
+            if not ear_only_flush and self.safety_abort_reason is None:
+                self.point_camera(0.0, 0.0)
             return False, accept_reason
         rec = {
             'pos': [round(float(v), 3) for v in est],
@@ -2245,7 +2300,7 @@ class CoquiSurveyNode(Node):
                          'listening_places': st.get('n_origins'), 'baseline_m': st.get('baseline_m'),
                          'parallax_deg': st.get('parallax_deg'), 'rms_deg': st.get('rms_deg'),
                          'hunt_steps': steps, 'hunt_s': round(hunt_s, 1)},
-            'robot_pose_at_photo': [round(v, 3) for v in p],
+            'robot_pose_at_photo': None if p is None else [round(v, 3) for v in p],
             'camera_pan_deg': round(math.degrees(self.pt_state.x), 1),
             'camera_tilt_deg': round(math.degrees(self.pt_state.y), 1),
             'sim_time_s': round(self.now(), 1),
@@ -2281,7 +2336,8 @@ class CoquiSurveyNode(Node):
                     self.known, br_radius, loudness=r[3], cfg=self.cfg)
             ]
         self.publish_markers(aim=None)   # RViz: the new frog; the camera stops aiming at it
-        self.point_camera(0.0, 0.0)
+        if not ear_only_flush and self.safety_abort_reason is None:
+            self.point_camera(0.0, 0.0)
         self.set_state('RECORDED', id=fid, pos=rec['pos'], visual=found, vantage=vantage)
         return True, accept_reason
 

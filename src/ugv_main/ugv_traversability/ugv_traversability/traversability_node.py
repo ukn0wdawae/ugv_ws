@@ -32,7 +32,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from .cloud_utils import apply, cloud_to_xyz, quat_to_rot, rot_to_rpy, rpy_to_rot, transform_to_matrix, \
     xyz_to_cloud_fields
 from .elevation_map import MotionClock, RollingCostGrid, RollingElevationMap, anchor_height_step, height_shift, \
-    transform_xy_grid
+    robot_tilt_deg, transform_xy_grid
 from .features import TraversabilityParams, clamp_footprint_cost, compute_traversability
 from .rocking import RockingParams, rocking_speed_limit
 
@@ -115,7 +115,9 @@ class TraversabilityNode(Node):
             recenter_dist=float(d('global_recenter_distance', 5.0).value),
             alpha=float(d('global_fusion_alpha', 0.5).value),
             max_cost=int(d('global_max_cost', 90).value),
-            lethal_confirm_hits=int(d('global_lethal_confirm_hits', 4).value))
+            lethal_confirm_hits=int(d('global_lethal_confirm_hits', 4).value),
+            driven_max_cost=int(d('global_driven_max_cost', 78).value))
+        self.driven_mark_radius = float(d('driven_mark_radius', 0.22).value)
         self.global_publish_rate = float(d('global_publish_rate', 2.0).value)
         self._last_global_pub = 0.0
         self._global_active_frame = None
@@ -488,6 +490,12 @@ class TraversabilityNode(Node):
             self.global_map.reset()
         self._global_active_frame = g_frame
         self.global_map.move_to(rx_g, ry_g)
+        # Driven-road provenance: only mark ground under the wheels when safely grounded (not tipping/capsized)
+        # on known terrain so noisy far-range slope scans cannot red-box an already-driven road (H7/H8/H10/H11).
+        tilt_deg = robot_tilt_deg(T_fr if self.odom_is_3d else None, self.imu_rp)
+        near_known = (((X - float(T_fr[0, 3])) ** 2 + (Y - float(T_fr[1, 3])) ** 2) <= 0.50 ** 2) & (cost >= 0)
+        if tilt_deg is not None and tilt_deg < (self.params.slope_critical_deg - 1.0) and int(near_known.sum()) >= 4:
+            self.global_map.mark_driven(rx_g, ry_g, radius=self.driven_mark_radius)
         self.global_map.update_from_local(Xg, Yg, terr_cost, lethal_mask=lethal_slope_mask)
 
         def _pack_i8(arr):

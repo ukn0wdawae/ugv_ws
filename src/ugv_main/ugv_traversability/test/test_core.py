@@ -654,3 +654,62 @@ def test_node_receives_tf_on_its_own_thread():
     src = open(os.path.join(os.path.dirname(__file__), '..', 'ugv_traversability', 'traversability_node.py'),
                encoding='utf-8').read()
     assert 'TransformListener(self.tf_buffer, None, spin_thread=True)' in src
+
+
+def test_rolling_cost_grid_driven_corridor_resists_redbox_trap_on_20_deg_shelf():
+    """Regression for hill runs H7/H8/H10/H11 (red-box trap on ~20 deg shelf):
+    1) Cells marked via `mark_driven(rx, ry, radius=0.22)` cannot be graduated to lethal `100` by
+       noisy far-range slope scans (even after 10 consecutive `lethal_mask=True` updates) and stay
+       capped at `<= driven_max_cost` (78 < survey `path_max_cost` 87), preserving the road home.
+    2) Adjacent UNDRIVEN hillside cells (> 0.35 m off the track) still graduate normally to `100`
+       after `lethal_confirm_hits` scans.
+    3) `driven_ok` shifts cleanly on `move_to()`, survives `clear_lethals()`, and resets on `reset()`.
+    4) `robot_tilt_deg` gates safe grounding (`< slope_critical_deg - 1.0`) vs tipping/capsized poses."""
+    from ugv_traversability.elevation_map import RollingCostGrid, robot_tilt_deg
+
+    g = RollingCostGrid(length=40.0, resolution=0.20, recenter_dist=5.0, alpha=0.5,
+                        max_cost=90, lethal_confirm_hits=4, driven_max_cost=78)
+    g.move_to(0.0, 0.0)
+    X, Y = grid(n=120)  # [-3, 3] m at 5 cm
+
+    # Rover drives east along the y=0 shelf from x=-2.0 to x=+2.0 while safely tilted at 20 deg (< 22 deg)
+    assert robot_tilt_deg(imu_rp=(0.0, np.radians(20.0))) == pytest.approx(20.0, abs=0.1)
+    assert robot_tilt_deg(imu_rp=(0.0, np.radians(24.0))) > 22.0
+    assert robot_tilt_deg(T_fr=np.diag([1.0, 1.0, np.cos(np.radians(75.0)), 1.0])) == pytest.approx(75.0, abs=0.1)
+    assert robot_tilt_deg(None, None) is None
+
+    for rx in np.linspace(-2.0, 2.0, 21):
+        assert g.mark_driven(float(rx), 0.0, radius=0.22) > 0
+
+    # Now noisy far-range scans push the ENTIRE 20 deg shelf AND adjacent hillside past 23 deg for 10 scans!
+    noisy_cost = np.full_like(X, 90, dtype=np.int8)
+    noisy_lethal = np.ones_like(X, dtype=bool)
+    for _ in range(10):
+        g.update_from_local(X, Y, noisy_cost, lethal_mask=noisy_lethal)
+
+    # 1) Every driven road cell along y=0 stays <= 78 (strictly < 87 path_max_cost and NEVER 100 lethal!)
+    for rx in np.linspace(-1.8, 1.8, 19):
+        ix = int(np.floor((rx - g.origin[0]) / g.res))
+        iy = int(np.floor((0.0 - g.origin[1]) / g.res))
+        assert g.driven_ok[iy, ix]
+        assert 0 <= g.data[iy, ix] <= 78, f'driven road cell at x={rx:.1f} closed with cost={g.data[iy, ix]}'
+        assert g.lethal_hits[iy, ix] < g.lethal_confirm_hits
+
+    # 2) Undriven steep hillside 1.2 m north of the road STILL graduates normally to lethal 100!
+    ix_mid = int(np.floor((0.0 - g.origin[0]) / g.res))
+    iy_cliff = int(np.floor((1.2 - g.origin[1]) / g.res))
+    assert not g.driven_ok[iy_cliff, ix_mid]
+    assert g.data[iy_cliff, ix_mid] == 100
+
+    # 3) Shift grid via move_to(8.0, 0.0): driven corridor provenance shifts with the map!
+    g.move_to(8.0, 0.0)
+    ix_s = int(np.floor((0.0 - g.origin[0]) / g.res))
+    iy_s = int(np.floor((0.0 - g.origin[1]) / g.res))
+    assert g.driven_ok[iy_s, ix_s] and g.data[iy_s, ix_s] <= 78
+
+    # 4) clear_lethals preserves driven_ok while wiping >=65 marks; reset clears everything
+    g.clear_lethals(keep_below=65)
+    assert g.driven_ok[iy_s, ix_s]
+    assert g.data[int(np.floor((1.2 - g.origin[1]) / g.res)), ix_s] == -1
+    g.reset()
+    assert not g.driven_ok.any() and (g.data == -1).all()

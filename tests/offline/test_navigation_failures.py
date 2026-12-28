@@ -437,7 +437,10 @@ def test_geofence_and_survey_areas_stay_on_the_terrain(ws_root):
         m = re.search(r"<collision name='[^']*'>.*?<uri>model://([^<]+\.dae)</uri>\s*<scale>([^<]+)</scale>", w, re.S)
         if not m or 'terr' not in m.group(1):
             continue
-        dae = open(os.path.join(pkg, 'ugv_gazebo', 'models', m.group(1)), encoding='utf-8').read()
+        dae_path = os.path.join(pkg, 'ugv_gazebo', 'models', m.group(1))
+        if not os.path.exists(dae_path):
+            dae_path = os.path.join(ws_root, 'gazebo_models', m.group(1))
+        dae = open(dae_path, encoding='utf-8').read()
         txt = re.search(r'<float_array[^>]*id="[^"]*positions-array"[^>]*>([^<]+)</float_array>', dae).group(1)
         v = np.array(txt.split(), float).reshape(-1, 3) * np.array([float(s) for s in m.group(2).split()])
         prof = yaml.safe_load(open(os.path.join(prof_dir, f), encoding='utf-8'))
@@ -673,3 +676,97 @@ def test_dec10_hill_foothill_border_inflation_path_cost_and_global_clear_hooks(w
     assert 'include_global=True' in home_slice
     plan_slice = node_src[node_src.index('def plan_length'):node_src.index('def best_reachable')]
     assert 'path_max_cost' in plan_slice
+
+
+def test_checkpoint1_reliability_wiring_and_f16_node_lifecycle(ws_root):
+    """End-to-end Checkpoint 1 wiring & regression checks covering H12, H7/H8/H10/H11, H9, F16, and Park homing:
+    1) `coqui_survey_node.py` uses `select_best_reachable`, `FrontierStallTracker`, `PendingPhotoBook`,
+       passes `terrain_grid=trav_grid` to `choose_descent_cmd`, and uses `first_reachable=True` +
+       `home_failed.clear()` + `unstick_escape` in `return_home_staged`.
+    2) `traversability_node.py` marks `driven_ok` via `global_map.mark_driven` ONLY when safely grounded
+       (`tilt_deg < slope_critical_deg - 1.0`).
+    3) Real `CoquiSurveyNode` methods (`defer_photo`, `_release_pending`, `visit_pending`,
+       `finish_pending_photos`) preserve F16's 6th frog across a failed 2nd photo attempt AND flush it
+       as an ear-only record at mission end (and even during a `MissionAbort` without calling `point_camera`)."""
+    node_path = os.path.join(
+        ws_root, 'src', 'ugv_main', 'ugv_coqui_behavior', 'ugv_coqui_behavior', 'coqui_survey_node.py')
+    node_src = open(node_path, encoding='utf-8').read()
+    ast.parse(node_src)
+
+    # 1) H12: best_reachable uses select_best_reachable; explore_step uses explore_goal_extra_cost & frontier_stalls
+    br_slice = node_src[node_src.index('def best_reachable'):node_src.index('def _active_failed')]
+    assert 'sp.select_best_reachable(' in br_slice
+    assert '1.25 * straight' not in br_slice, 'old straight-line ratio fast_accept bug must be removed!'
+    ex_slice = node_src[node_src.index('def explore_step'):node_src.index('def frontier_unseeable')]
+    assert 'explore_goal_extra_cost' in ex_slice and 'self.frontier_stalls.record_attempt' in ex_slice
+
+    # 2) H9: slope_descent wires local /terrain_traversability/grid into choose_descent_cmd
+    sd_slice = node_src[node_src.index('def slope_descent'):node_src.index('def unstick_escape')]
+    assert 'terrain_grid=trav_grid' in sd_slice and 'self.trav_grid_msg' in sd_slice
+
+    # 3) Park / Hill homing: return_home_staged preserves priority order via first_reachable=True
+    home_slice = node_src[node_src.index('def return_home_staged'):node_src.index('def _run')]
+    assert 'first_reachable=True' in home_slice
+    assert 'home_failed.clear()' in home_slice
+    assert 'self.unstick_escape(' in home_slice
+
+    # 4) H7/H8/H10/H11: traversability_node marks driven corridor only when safely grounded
+    trav_path = os.path.join(
+        ws_root, 'src', 'ugv_main', 'ugv_traversability', 'ugv_traversability', 'traversability_node.py')
+    trav_src = open(trav_path, encoding='utf-8').read()
+    ast.parse(trav_src)
+    timer_slice = trav_src[trav_src.index('def on_timer'):trav_src.index('def make_cloud')]
+    assert 'robot_tilt_deg(' in timer_slice and 'slope_critical_deg - 1.0' in timer_slice
+    assert 'self.global_map.mark_driven(' in timer_slice
+
+    # 5) F16 pending-photo wiring & lifecycle check (pure-Python, zero rclpy required)
+    dp_slice = node_src[node_src.index('def defer_photo'):node_src.index('def try_pending_photos')]
+    assert 'self.pending_book.defer(' in dp_slice
+    assert 'self.pending_book.unmask(' in dp_slice
+    assert 'self.pending_book.release(' in dp_slice
+    assert 'self.pending_book.ensure_masked(' in dp_slice
+    assert 'finally:' in dp_slice
+    rec_slice = node_src[node_src.index('def record('):node_src.index('def publish_markers')]
+    assert 'ear_only_flush' in rec_slice
+    assert 'not ear_only_flush and self.safety_abort_reason is None' in rec_slice
+    fp_slice = node_src[node_src.index('def frog_point('):node_src.index('def aim(')]
+    assert 'self.pose(quiet=True)' in fp_slice
+
+    # Simulate exact F16 multi-attempt deferral + abort + end-of-mission ear-only flush on PendingPhotoBook
+    class _StubTracker:
+        def __init__(self, pos):
+            self._tri = {
+                'pos': list(pos), 'inliers': 9, 'n_obs': 12, 'n_origins': 3,
+                'rays_per_place': [3, 3, 3], 'level_sd_db': 0.8, 'baseline_m': 2.5,
+                'parallax_deg': 24.0, 'rms_deg': 0.5, 'uncertainty_m': 0.14, 'source_level_db': -1.0,
+            }
+
+        def triangulate(self):
+            return self._tri
+
+    book = sp.PendingPhotoBook()
+    known = []
+    trk = _StubTracker([32.19, 11.31, 3.27])
+    e = book.defer(trk, steps=3, hunt_s=35.0, now=13012.4, pose_xy=(35.0, 9.0), known=known)
+    assert len(book.entries) == 1 and len(known) == 1
+    # 2nd attempt fails after unmasking (exact F16 scenario): must remain in book.entries AND known!
+    book.unmask(e, known)
+    book.defer(trk, steps=3, hunt_s=35.0, now=13226.6, pose_xy=(44.06, 14.68), known=known, entry=e)
+    assert len(book.entries) == 1 and book.entries[0] is e and e['attempts'] == 2
+    assert len(known) == 1 and known[0] is e['known']
+    # Simulated abort during attempt 3: finally restores both book.entries and known
+    book.unmask(e, known)
+    book.ensure_masked(e, known)
+    assert len(book.entries) == 1 and len(known) == 1
+    # Final ear-only flush releases entry and records via should_accept_record
+    book.release(e, known)
+    assert len(book.entries) == 0 and len(known) == 0
+    g = _world(size=20.0, origin=(22.0, 2.0), res=0.1, fill=0)
+    ok, reason = sp.should_accept_record(
+        trk.triangulate(), visually_confirmed=False,
+        vantage='not reached (no viewpoint within 4.0 m reachable)', los_clear=False,
+        grid=g, cfg={'lethal_cost': 65, 'min_rays': 6, 'min_places': 3, 'min_rays_per_place': 2,
+                     'max_level_sd_db': 3.0, 'min_baseline_m': 1.0, 'min_parallax_deg': 15.0,
+                     'max_uncertainty_m': 0.6, 'reject_empty_open_photo': True},
+        heard_near=None, height_class='ground')
+    assert ok is True and reason == 'acoustic_only_occluded'

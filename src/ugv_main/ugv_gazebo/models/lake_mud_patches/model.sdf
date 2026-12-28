@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<sdf version="1.6">
+  <model name="lake_mud_patches">
+    <static>true</static>
+    <link name="link_0">
+      <visual name="visual">
+        <geometry>
+          <mesh>
+            <uri>model://lake_mud_patches/meshes/mud_patch_1.dae</uri>
+            <scale>1 1 1</scale>
+          </mesh>
+        </geometry>
+        <material>
+          <script>
+            <uri>model://lake_mud_patches/materials/scripts</uri>
+            <uri>model://lake_mud_patches/materials/textures</uri>
+            <name>vrc/shoreline_mud</name>
+          </script>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

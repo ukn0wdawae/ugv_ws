@@ -304,10 +304,16 @@ class RollingCostGrid:
     lethal slopes/drop-offs (`lethal_mask` seen >= `lethal_confirm_hits` updates) graduate to 100 so
     NavfnPlanner routes around cliffs instead of planning straight across them; re-observing moderate
     terrain automatically clears `lethal_hits` back below `max_cost`.
+
+    Driven-road provenance (`driven_ok`): cells the rover physically drove/stood over while safely
+    grounded (`mark_driven`) cannot be graduated to lethal `100` by noisy far-range slope scans and
+    stay capped at `<= min(max_cost, driven_max_cost)` so already-driven ~20 deg shelves stay passable
+    for exploration and `HOME` return (real rigid obstacles still mark via Nav2 ObstacleLayer / tactile
+    hazards).
     """
 
     def __init__(self, length=110.0, resolution=0.20, recenter_dist=5.0, alpha=0.5, max_cost=90,
-                 lethal_confirm_hits=4):
+                 lethal_confirm_hits=4, driven_max_cost=78):
         self.res = float(resolution)
         self.n = int(round(length / resolution))
         if self.n % 2:
@@ -316,8 +322,10 @@ class RollingCostGrid:
         self.alpha = float(alpha)
         self.max_cost = int(np.clip(max_cost, 1, 95))
         self.lethal_confirm_hits = max(0, int(lethal_confirm_hits))
+        self.driven_max_cost = int(np.clip(driven_max_cost, 1, self.max_cost))
         self.data = np.full((self.n, self.n), -1, dtype=np.int8)
         self.lethal_hits = np.zeros((self.n, self.n), dtype=np.uint8)
+        self.driven_ok = np.zeros((self.n, self.n), dtype=bool)
         self.origin = None
 
     @property
@@ -330,16 +338,60 @@ class RollingCostGrid:
     def reset(self):
         self.data.fill(-1)
         self.lethal_hits.fill(0)
+        self.driven_ok.fill(False)
         self.origin = None
 
     def clear_lethals(self, keep_below=65):
         """Clear confirmed/unconfirmed lethal & high-slope marks (`>= keep_below`) back to `-1` unknown
-        and zero `lethal_hits`, while preserving mapped low-slope drivable trail memory (`< keep_below`)."""
+        and zero `lethal_hits`, while preserving mapped low-slope drivable trail memory (`< keep_below`)
+        and persistent `driven_ok` road provenance."""
         self.lethal_hits.fill(0)
         if keep_below <= 0:
             self.data.fill(-1)
         else:
             self.data[self.data >= int(keep_below)] = -1
+
+    def mark_driven(self, rx, ry, radius=0.22):
+        """Mark cells within `radius` of `(rx, ry)` as physically driven while safely grounded.
+
+        Prevents noisy far-range slope scans from graduating the already-driven corridor to lethal
+        `100` (H7/H8/H10/H11 red-box trap) and immediately lowers any existing slope cost in those
+        cells to `<= driven_max_cost` (unknown `-1` cells are left untouched until observed).
+        Returns the number of cells marked.
+        """
+        if self.origin is None:
+            return 0
+        rx, ry, r = float(rx), float(ry), float(radius)
+        if r <= 0.0:
+            return 0
+        ix = int(np.floor((rx - self.origin[0]) / self.res))
+        iy = int(np.floor((ry - self.origin[1]) / self.res))
+        k = max(0, int(np.ceil(r / self.res)))
+        x0, x1 = max(0, ix - k), min(self.n, ix + k + 1)
+        y0, y1 = max(0, iy - k), min(self.n, iy + k + 1)
+        if x0 >= x1 or y0 >= y1:
+            return 0
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        cx = self.origin[0] + (xx + 0.5) * self.res
+        cy = self.origin[1] + (yy + 0.5) * self.res
+        disc = (cx - rx) ** 2 + (cy - ry) ** 2 <= r * r
+        cap = np.int8(min(self.max_cost, self.driven_max_cost))
+        if not disc.any():
+            if 0 <= ix < self.n and 0 <= iy < self.n:
+                self.driven_ok[iy, ix] = True
+                self.lethal_hits[iy, ix] = 0
+                if self.data[iy, ix] > cap:
+                    self.data[iy, ix] = cap
+                return 1
+            return 0
+        sub_drv = self.driven_ok[y0:y1, x0:x1]
+        sub_hits = self.lethal_hits[y0:y1, x0:x1]
+        sub_data = self.data[y0:y1, x0:x1]
+        sub_drv[disc] = True
+        sub_hits[disc] = 0
+        high = disc & (sub_data > cap)
+        sub_data[high] = cap
+        return int(disc.sum())
 
     def move_to(self, x, y):
         snap = lambda v: np.floor(v / self.res) * self.res  # noqa: E731
@@ -354,13 +406,16 @@ class RollingCostGrid:
         n = self.n
         out = np.full((n, n), -1, dtype=np.int8)
         out_hits = np.zeros((n, n), dtype=np.uint8)
+        out_drv = np.zeros((n, n), dtype=bool)
         if abs(dx) < n and abs(dy) < n:
             sl_dst = (slice(max(0, -dy), n - max(0, dy)), slice(max(0, -dx), n - max(0, dx)))
             sl_src = (slice(max(0, dy), n - max(0, -dy)), slice(max(0, dx), n - max(0, -dx)))
             out[sl_dst] = self.data[sl_src]
             out_hits[sl_dst] = self.lethal_hits[sl_src]
+            out_drv[sl_dst] = self.driven_ok[sl_src]
         self.data = out
         self.lethal_hits = out_hits
+        self.driven_ok = out_drv
         self.origin = self.origin + d * self.res
 
     def update_from_local(self, X, Y, local_cost, lethal_mask=None):
@@ -387,6 +442,7 @@ class RollingCostGrid:
         mean_v = sums / np.maximum(cnts, 1)
         dv = self.data.ravel()
         hv = self.lethal_hits.ravel()
+        drv_u = self.driven_ok.ravel()[uniq]
         cur = dv[uniq]
         # When previously graduated to 100, blend from max_cost once non-lethal ground is observed
         cur_base = np.minimum(cur.astype(np.float32), float(self.max_cost))
@@ -400,11 +456,32 @@ class RollingCostGrid:
             if l_vals is not None:
                 l_frac = np.bincount(inv, weights=l_vals[ok]) / np.maximum(cnts, 1)
                 hits_u = np.where(l_frac >= 0.5, np.minimum(hits_u + 1, 255), hits_u)
+            # Driven-road provenance: noisy slope scans cannot graduate physically driven ground to lethal 100
+            cap_hits = max(0, self.lethal_confirm_hits - 1)
+            hits_u = np.where(drv_u, np.minimum(hits_u, cap_hits), hits_u)
             hv[uniq] = hits_u.astype(np.uint8)
             out_cost = np.where(hv[uniq] >= self.lethal_confirm_hits, np.int8(100), out_cost)
 
+        cap_cost = np.int8(min(self.max_cost, self.driven_max_cost))
+        out_cost = np.where(drv_u & (out_cost > cap_cost), cap_cost, out_cost)
         dv[uniq] = out_cost
         return len(uniq)
+
+
+def robot_tilt_deg(T_fr=None, imu_rp=None):
+    """Conservative total inclination (deg) from a 3D pose matrix `T_fr` and/or `(roll, pitch)` rad.
+
+    Returns the maximum available tilt across inputs, or `None` when neither attitude source is present.
+    """
+    tilts = []
+    if T_fr is not None:
+        uz = float(np.clip(T_fr[2, 2], -1.0, 1.0))
+        tilts.append(float(np.degrees(np.arccos(uz))))
+    if imu_rp is not None:
+        r, p = float(imu_rp[0]), float(imu_rp[1])
+        uz_imu = float(np.clip(np.cos(r) * np.cos(p), -1.0, 1.0))
+        tilts.append(float(np.degrees(np.arccos(uz_imu))))
+    return max(tilts) if tilts else None
 
 
 def transform_xy_grid(T_gm, X, Y, rx, ry):

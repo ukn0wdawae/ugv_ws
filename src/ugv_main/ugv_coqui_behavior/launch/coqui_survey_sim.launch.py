@@ -1,9 +1,9 @@
 """SIMULATION side of the Coqui survey: Gazebo world with the frogs + robot + the frogs' calls.
 
-    ros2 launch ugv_coqui_behavior coqui_survey_sim.launch.py [profile:=forest|hill|park]
+    ros2 launch ugv_coqui_behavior coqui_survey_sim.launch.py [profile:=forest|hill|park|lake]
          [gui:=true] [follow:=false] [show_truth:=false] [seed:=auto|<N>] [randomize:=true|false]
-         [randomize_spawn:=false] [motor_noise_gain:=0.06] [overlap_prob:=0.25] [echo_gain:=0.12]
-         [schedule:=chorus|turns] [call_variation:=true]
+         [randomize_spawn:=false] [terrain_physics:=true] [motor_noise_gain:=0.06]
+         [overlap_prob:=0.25] [echo_gain:=0.12] [schedule:=chorus|turns] [call_variation:=true]
          [x:= y:= z:= yaw:=]
 
 This is "the world". The robot stack (coqui_survey.launch.py) runs separately and never reads the
@@ -223,6 +223,19 @@ def setup(context):
                  'ambient_clutter_prob': float(lc('ambient_clutter_prob')),
              }]),
     ]
+    if lc('terrain_physics').strip().lower() in ('true', '1', 'yes'):
+        acts.append(Node(
+            package='ugv_gazebo',
+            executable='terrain_physics_node.py',
+            name='terrain_physics_node',
+            output='screen',
+            parameters=[{
+                'use_sim_time': True,
+                'profile': profile,
+                'robot_model': ROBOT_MODEL,
+                'target_link': f'{ROBOT_MODEL}::base_link',
+            }],
+        ))
     if lc('gui') == 'true':
         acts.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(gz, 'launch', 'gzclient.launch.py')),
@@ -238,7 +251,9 @@ def generate_launch_description():
     os.environ['UGV_MODEL'] = ROBOT_MODEL   # read by spawn_ugv / robot_state_publisher launch files
     return LaunchDescription([
         DeclareLaunchArgument('profile', default_value='forest',
-                              description='world profile (forest | hill | park); picks <profile>_coqui_survey.world and spawn'),
+                              description='world profile (forest | hill | park | lake); picks <profile>_coqui_survey.world and spawn'),
+        DeclareLaunchArgument('terrain_physics', default_value='true',
+                              description='run simulation-side terrain physics hazard node (water/mud/grass drag)'),
         DeclareLaunchArgument('world', default_value='', description='override world path'),
         DeclareLaunchArgument('truth_file', default_value='', description='override frog truth file'),
         DeclareLaunchArgument('truth_out', default_value='',

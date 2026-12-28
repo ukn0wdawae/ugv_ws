@@ -19,7 +19,7 @@ foreach(dir launch launch/bringup launch/slam urdf worlds param)
   install(FILES ${files} DESTINATION share/${PROJECT_NAME}/${dir})
 endforeach()
 
-install(PROGRAMS scripts/spawn_entity_clean.py
+install(PROGRAMS scripts/spawn_entity_clean.py scripts/terrain_physics_node.py
     DESTINATION lib/${PROJECT_NAME}
 )
 

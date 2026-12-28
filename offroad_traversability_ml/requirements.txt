@@ -1,0 +1,28 @@
+# Core numerical (pinned <2.0 for CUDA / OpenCV / TensorRT wheel compatibility)
+numpy==1.26.4
+
+# Deep learning & vision backbones
+torch>=2.2.0
+torchvision>=0.17.0
+timm>=1.0.0
+transformers>=4.40.0
+
+# Edge export & GPU acceleration (install with --extra-index-url https://pypi.nvidia.com)
+onnx>=1.16.0
+onnxscript>=0.1.0
+onnxruntime-gpu>=1.18.0
+tensorrt-cu12>=10.10.0,<11.0
+
+# Image processing, augmentation & evaluation
+opencv-python-headless>=4.9.0
+albumentations>=1.4.0
+scikit-learn>=1.4.0
+matplotlib>=3.8.0
+Pillow>=10.0.0
+PyYAML>=6.0
+tqdm>=4.66.0
+
+# Dataset downloads & testing
+gdown>=5.1.0
+requests>=2.31.0
+pytest>=8.0.0

@@ -872,3 +872,219 @@ def test_unstick_escape_plan_backs_clear_when_front_bumper_is_against_tree():
     g_boxed = sp.Grid(g.origin_x, g.origin_y, g.resolution, g.data.copy())
     g_boxed.data[((X - 43.80) ** 2 + (Y - (-0.15)) ** 2) <= 0.30 ** 2] = 100
     assert sp.unstick_escape_plan(pose, g_boxed, area=area) is None
+
+
+# ----------------------------------------------- H12 frontier oscillation & stall tracker regressions
+def test_h12_select_best_reachable_never_picks_far_foothill_over_near_and_commits():
+    """Regression for hill run H12 (119 alternations between two 45 m foothill frontiers):
+    Foothill frontiers carry a fixed steep-approach path penalty (+6 m). Previously `fast_accept`
+    returned the first candidate with `L <= 1.25 * straight + 0.8` without comparing candidates, so
+    from nearby the close frontier failed the ratio and the 45 m frontier behind the rover passed!
+    With lower-bound `select_best_reachable` + `explore_goal_extra_cost` commitment hysteresis, the
+    rover drives monotonically to its committed frontier across 8 m listening stops with 0 flips."""
+    west = (-10.1, -7.4, 'frontier')
+    east = (34.9, -7.1, 'frontier')
+    cfg = dict(CFG, frontier_resume_radius_m=2.0, frontier_switch_ratio=0.5, frontier_commit_bonus_m=3.0)
+
+    # Fixed +6.0 m foothill approach penalty on both frontiers (reproduces H12's exact geometry)
+    def plan_from(robot_xy):
+        calls = []
+
+        def _plan(x, y):
+            calls.append((x, y))
+            return math.hypot(x - robot_xy[0], y - robot_xy[1]) + 6.0
+
+        return _plan, calls
+
+    # 1) Robot at (4.6, -12.7): west is 15.6 m away (L=21.6), east is 30.8 m away (L=36.8).
+    #    Old ratio check: west 21.6 > 1.25*15.6+0.8=20.3 (FAIL), east 36.8 <= 1.25*30.8+0.8=39.3 (ACCEPT!).
+    #    New lower-bound select_best_reachable MUST pick west in BOTH orderings, and early-accept in 1 RPC when rank 0!
+    p_fn, calls = plan_from((4.6, -12.7))
+    goal, L = sp.select_best_reachable([west, east], p_fn, robot_xy=(4.6, -12.7), fast_accept=True, max_checks=4)
+    assert goal == west and L == pytest.approx(math.hypot(-10.1 - 4.6, -7.4 + 12.7) + 6.0)
+    assert len(calls) == 1, 'rank 0 already beats lower bound of east (21.6 <= 30.2), so only 1 RPC needed'
+
+    p_fn2, calls2 = plan_from((4.6, -12.7))
+    goal2, _ = sp.select_best_reachable([east, west], p_fn2, robot_xy=(4.6, -12.7), fast_accept=True, max_checks=4)
+    assert goal2 == west and len(calls2) == 2, 'must NOT early-accept far east when close west has lower bound 15.0'
+
+    # 2) Simulate multi-stop drive from (12, -13) west toward `west = (-10.1, -7.4)` with 8 m LISTEN stops:
+    #    even if `east` temporarily has a slightly lower raw path cost near the midpoint, goal commitment
+    #    hysteresis keeps driving monotonically to `west` with ZERO alternations!
+    rx, ry = 12.0, -13.0
+    committed = None
+    choices = []
+    for _step in range(4):
+        cands = [east, west]  # deliberately put opposite frontier first to test resume + hysteresis!
+        resumed = committed is not None
+        if resumed:
+            cands = sp.resume_first(cands, (rx, ry), committed,
+                                    cfg['frontier_resume_radius_m'], cfg['frontier_switch_ratio'])
+        extra = (lambda c, rank, _com=committed, _res=resumed, _xy=(rx, ry):
+                 sp.explore_goal_extra_cost(c, rank, _com, _xy, cfg, resumed=_res))
+        p_fn_s, _ = plan_from((rx, ry))
+        chosen, _ = sp.select_best_reachable(cands, p_fn_s, robot_xy=(rx, ry), extra_cost=extra,
+                                             fast_accept=True, max_checks=4)
+        assert chosen == west
+        choices.append(chosen)
+        committed = (chosen[0], chosen[1])
+        # Drive 8 m toward `west`
+        d = math.hypot(west[0] - rx, west[1] - ry)
+        step_m = min(8.0, d)
+        rx += (west[0] - rx) * step_m / max(d, 1e-6)
+        ry += (west[1] - ry) * step_m / max(d, 1e-6)
+        if math.hypot(west[0] - rx, west[1] - ry) <= 1.0:
+            break
+    assert all(c == west for c in choices) and math.hypot(west[0] - rx, west[1] - ry) <= 1.0
+
+
+def test_frontier_stall_tracker_cools_down_no_gain_foothill_and_allows_transit():
+    """H12 no-gain stall tracker:
+    1) Legitimate multi-leg transit across already-mapped road toward a distant switchback frontier
+       (each LISTEN leg advancing >= 2 m without switching) is NEVER penalized.
+    2) Repeatedly approaching a foothill dead-end without adding mapped or heard area penalizes it on
+       visit 1 and cools it down on visit 2, causing `frontier_candidates` to pivot cleanly onto the
+       switchback road.
+    3) Bouncing back to a previously left region with no gain is caught immediately; real gain resets."""
+    tr = sp.FrontierStallTracker(region_radius=4.0, min_gain_m2=2.0, arrive_radius=3.5,
+                                 progress_min_m=2.0, penalty_per_stall_m=8.0, max_stalls=2, cooldown_sec=180.0)
+    switchback = (-22.0, -12.5)
+    foothill = (3.0, -7.2)
+
+    # 1) 4 consecutive mid-transit LISTEN legs (8 m each) across mapped ground toward switchback -> 0 stalls!
+    x = 20.0
+    for k in range(4):
+        x_next = x - 8.0
+        stalled, cooled = tr.record_attempt(switchback, (x, -12.5), (x_next, -12.5),
+                                            'LISTEN', delta_mapped_m2=0.0, delta_heard_m2=0.0, now=10.0 * k)
+        assert not stalled and not cooled
+        assert tr.penalty(switchback, 10.0 * k) == 0.0
+        x = x_next
+
+    # 2) Arriving at foothill dead-end twice with < 2 m2 gain -> stall 1 adds +8 m, stall 2 cools it down!
+    st1, cool1 = tr.record_attempt(foothill, (3.0, -11.5), (3.0, -8.5), 'HANDOFF', 0.4, 0.0, now=100.0)
+    assert st1 and not cool1 and tr.penalty(foothill, 101.0) == pytest.approx(8.0)
+    st2, cool2 = tr.record_attempt((3.2, -7.0), (3.0, -11.5), (3.1, -8.2), 'SUCCEEDED', 0.2, 0.0, now=120.0)
+    assert st2 and cool2 and tr.is_cooled_down(foothill, 125.0)
+    assert tr.retryable(125.0) and not tr.is_cooled_down(foothill, 305.0)
+
+    # Verify frontier_candidates skips the cooled-down foothill and picks the open switchback frontier!
+    g = sp.Grid(-26.0, -16.0, 0.2, np.full((80, 180), -1, dtype=np.int16))
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    X = g.origin_x + (xx + 0.5) * g.resolution
+    Y = g.origin_y + (yy + 0.5) * g.resolution
+    # Mapped road along y in [-14, -10] from x=-12 to +6, plus foothill pocket north to y=-7 around x=3
+    g.data[(X >= -12.0) & (X <= 6.0) & (Y >= -14.0) & (Y <= -10.0)] = 0
+    g.data[(X >= 1.5) & (X <= 4.5) & (Y >= -10.5) & (Y <= -7.0)] = 0
+    # Block north wall elsewhere so only the foothill at (3, -7) and west switchback at (-12, -12) are frontiers
+    g.data[(X >= -12.0) & (X <= 1.4) & (Y >= -10.2) & (Y <= -9.6)] = 100
+    g.data[(X >= 4.6) & (X <= 6.5) & (Y >= -14.5) & (Y <= -9.6)] = 100
+    g.data[(X >= -12.5) & (X <= 6.5) & (Y >= -14.5) & (Y <= -13.8)] = 100
+    area = [-25.0, 9.0, -15.5, -1.0]
+    cfg = dict(CFG, frontier_min_dist_m=1.5, frontier_split_m=4.0, frontier_heading_penalty_m=1.0)
+    # Without stall_tracker, robot at (2, -11) sees the closer foothill frontier first
+    raw = sp.frontier_candidates((2.0, -11.0), math.pi / 2, area, g, [], cfg)
+    assert raw and any(abs(xy[0] - 3.0) < 2.5 and xy[1] > -8.5 for _, xy, _ in raw)
+    # With stall_tracker cooling down the foothill, frontier_candidates pivots cleanly to the west switchback!
+    pivoted = sp.frontier_candidates((2.0, -11.0), math.pi / 2, area, g, [], cfg, stall_tracker=tr, now=130.0)
+    assert pivoted and all(xy[0] < -5.0 for _, xy, _ in pivoted)
+
+    # 3) Real gain resets stalls; bounce-back with no gain increments stalls immediately
+    tr2 = sp.FrontierStallTracker(max_stalls=2)
+    reg_a, reg_b = (-10.0, -7.0), (35.0, -7.0)
+    assert tr2.record_attempt(reg_a, (10.0, -12.0), (2.0, -12.0), 'LISTEN', 0.0, 0.0, now=10.0) == (False, False)
+    assert tr2.record_attempt(reg_b, (2.0, -12.0), (10.0, -12.0), 'LISTEN', 0.0, 0.0, now=20.0) == (False, False)
+    # Bouncing back to reg_a with zero gain -> immediately flagged!
+    assert tr2.record_attempt(reg_a, (10.0, -12.0), (2.0, -12.0), 'LISTEN', 0.0, 0.0, now=30.0) == (True, False)
+    assert tr2.penalty(reg_a, 31.0) == pytest.approx(8.0)
+    # Real gain clears the streak
+    assert tr2.record_attempt(reg_a, (2.0, -12.0), (-8.0, -8.0), 'HANDOFF', 15.0, 4.0, now=40.0) == (False, False)
+    assert tr2.penalty(reg_a, 41.0) == 0.0
+
+
+# ----------------------------------------------- F16 postponed photo drop & homing priority regressions
+def test_f16_pending_photo_book_never_drops_frog_across_failed_retries_or_aborts():
+    """Regression for forest run F16 (`survey_20261211_113540_7e9b`):
+    A bush frog was located 0.08 m from truth, deferred (attempt 1), retried mid-mission (attempt 2,
+    viewpoint unreachable after geofence trip), and previously disappeared from `pending_photos`
+    while staying masked in `known` so `finish_pending_photos` lost the 6th frog!
+    `PendingPhotoBook` MUST keep the frog pending across any number of failed retries and aborts so
+    it is guaranteed to be recorded by ear at mission end."""
+    class _FakeTracker:
+        def __init__(self, pos):
+            self._tri = {
+                'pos': list(pos), 'inliers': 9, 'n_obs': 12, 'n_origins': 3,
+                'rays_per_place': [3, 3, 3], 'level_sd_db': 0.9, 'baseline_m': 2.8,
+                'parallax_deg': 26.0, 'rms_deg': 0.4, 'uncertainty_m': 0.12, 'source_level_db': -1.0,
+            }
+
+        def triangulate(self):
+            return self._tri
+
+    book = sp.PendingPhotoBook()
+    known = []
+    trk = _FakeTracker([32.19, 11.31, 3.27])
+
+    # Attempt 1: initial deferral after hunt
+    e1 = book.defer(trk, steps=3, hunt_s=40.0, now=13012.4, pose_xy=(35.0, 9.0), known=known)
+    assert e1['attempts'] == 1
+    assert len(book.entries) == 1 and book.entries[0] is e1
+    assert len(known) == 1 and known[0] is e1['known']
+
+    # Attempt 2 (exact F16 failure sequence!): unmask for attempt -> viewpoint fails -> re-defer!
+    book.unmask(e1, known)
+    assert len(known) == 0
+    assert len(book.entries) == 1  # stays tracked even while attempt is in progress!
+    e2 = book.defer(trk, steps=3, hunt_s=40.0, now=13226.6, pose_xy=(44.06, 14.68), known=known, entry=e1)
+    assert e2 is e1 and e1['attempts'] == 2
+    assert len(book.entries) == 1 and book.entries[0] is e1, 'F16 bug: re-deferral dropped entry!'
+    assert len(known) == 1 and known[0] is e1['known']
+
+    # Even if a caller had released `entry` first (as the old visit_pending did) and then re-deferred:
+    book.release(e1, known)
+    assert len(book.entries) == 0
+    book.defer(trk, steps=3, hunt_s=40.0, now=13300.0, pose_xy=(40.0, 12.0), known=known, entry=e1)
+    assert len(book.entries) == 1 and book.entries[0] is e1
+    assert len(known) == 1 and known[0] is e1['known']
+
+    # Mid-attempt abort (e.g. MissionAbort during reach_viewpoint): ensure_masked preserves it for abort flush
+    book.unmask(e1, known)
+    book.ensure_masked(e1, known)
+    assert len(book.entries) == 1 and len(known) == 1
+
+    # End-of-mission ear-only flush: should_accept_record MUST accept complete acoustic fix when vantage not reached
+    g = world(size=20.0, origin=(22.0, 2.0))
+    ok, reason = sp.should_accept_record(
+        trk.triangulate(), visually_confirmed=False,
+        vantage='not reached (no viewpoint within 4.0 m reachable)', los_clear=False,
+        grid=g, cfg=CFG, heard_near=None, height_class='ground')
+    assert ok is True and reason == 'acoustic_only_occluded'
+
+
+def test_select_best_reachable_first_reachable_respects_homing_priority_order():
+    """Return-home staging orders candidates by priority (direct home -> farthest progressive breadcrumb
+    -> near breadcrumb -> retrace). `first_reachable=True` must pick direct home or the farthest
+    progressive breadcrumb instead of letting a 1.8 m nearby breadcrumb win by shortest path length."""
+    home = (47.0, 1.0)
+    far_bc = (42.8, 8.7)
+    near_bc = (32.0, -11.0)
+    robot = (31.0, -12.5)
+    cands = [home, far_bc, near_bc]
+
+    # Case 1: home itself is reachable (L=24 m) while near_bc is only 1.8 m away
+    def plan_all(x, y):
+        return math.hypot(x - robot[0], y - robot[1])
+
+    # Without first_reachable, shortest-path selection hijacks homing to near_bc (1.8 m)!
+    short_goal, _ = sp.select_best_reachable(cands, plan_all, max_checks=14, first_reachable=False)
+    assert short_goal == near_bc
+    # With first_reachable=True, direct home wins immediately!
+    home_goal, _ = sp.select_best_reachable(cands, plan_all, max_checks=14, first_reachable=True)
+    assert home_goal == home
+
+    # Case 2: home blocked by unknown (-1) -> picks farthest progressive breadcrumb (42.8, 8.7), NOT near_bc!
+    def plan_no_home(x, y):
+        return None if (x, y) == home else math.hypot(x - robot[0], y - robot[1])
+
+    stage_goal, _ = sp.select_best_reachable(cands, plan_no_home, max_checks=14, first_reachable=True)
+    assert stage_goal == far_bc

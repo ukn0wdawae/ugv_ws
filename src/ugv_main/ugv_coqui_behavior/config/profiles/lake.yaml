@@ -1,0 +1,28 @@
+# Profile: lakeshore meadow & shoreline hazards (lake_coqui_survey.world), sandy beach and gentle
+# rolling grassy meadow bordering a large flat water basin (`lago`, top z = 3.521 m) with wet
+# shoreline mud patches (`mud_patch_1..5`), tall grass clumps (`altaniv*`), bushes (`arbusto3`,
+# `dry_bush`), and scattered deciduous trees (`tree_8`).
+# Merged on top of survey_base.yaml (`survey:`) and nav2_survey_base.yaml (`nav2:`).
+# Trailhead initial pose (x, y, z, yaw) on flat dry meadow east of the lake facing WNW toward the
+# central meadow, shoreline mud patches, and water basin so wheel-encoder odom (starting at 0,0)
+# aligns with survey_area without reading any simulation ground truth.
+initial_pose: [18.0, 4.0, 4.53, 2.85]
+survey:
+  coqui_survey:
+    ros__parameters:
+      # Covers the traversable shoreline, trees, bushes, tall grass, and mud patches while bordering
+      # the northwest open water basin (`lago`) inside `terreno_lago` (`[-49.75, 49.31] x [-24.88, 24.66]`).
+      survey_area: [-28.5, 21.0, -20.5, 15.5]
+      max_mission_sec: 3600.0
+nav2:
+  local_costmap:
+    local_costmap:
+      ros__parameters:
+        inflation_layer:
+          inflation_radius: 0.32
+  global_costmap:
+    global_costmap:
+      ros__parameters:
+        # Sized at 10 cm resolution so the entire 49.5 x 36.0 m lake survey box stays inside the rolling window
+        width: 64
+        height: 50

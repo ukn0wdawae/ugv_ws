@@ -437,6 +437,14 @@ class CoverageMap:
         a = self.res * self.res
         return float(d.sum()) * a, float((d & self.heard).sum()) * a
 
+    def known_area_m2(self):
+        """Total area (m2) already mapped as either DRIVABLE or BLOCKED."""
+        return float((self.state != self.UNKNOWN).sum()) * self.res * self.res
+
+    def heard_area_m2(self):
+        """Total area (m2) inside the survey box marked heard."""
+        return float(self.heard.sum()) * self.res * self.res
+
     def heard_pct(self):
         d, h = self.stats()
         return 0.0 if d <= 0 else 100.0 * h / d
@@ -618,7 +626,8 @@ def _split_frontier_cluster(comp, res, max_span_m, min_cells):
 
 
 def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=None,
-                        coverage=None, useful_radius=None, known=None, prev_goal=None, attractors=None):
+                        coverage=None, useful_radius=None, known=None, prev_goal=None, attractors=None,
+                        stall_tracker=None, now=0.0):
     """Industry-standard frontier detection inside `area` [xmin, xmax, ymin, ymax]: clusters of
     known-free cells bordering unknown (-1) cells. Ranked lowest-cost first combining travel distance,
     cluster size (information gain), heading continuity (avoid oscillating), and optional Tier-1
@@ -722,6 +731,8 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
                 continue
             best_pt = cand_pt
         gx, gy = best_pt
+        if stall_tracker is not None and stall_tracker.is_cooled_down((gx, gy), now):
+            continue
         gain = None
         if coverage is not None and useful_radius is not None:
             gain = coverage.unheard_area_near((gx, gy), useful_radius)
@@ -732,6 +743,8 @@ def frontier_candidates(robot_xy, robot_yaw, area, grid, failed, cfg, weak_rays=
         terrain_w = float(cfg.get('terrain_cost_weight', 0.08))
         near_cost = max(0, grid.cost(gx, gy), grid.max_cost_disc(gx, gy, f_clear))
         score = dist - size_w * min(len(comp), 40) + head_w * heading_err + terrain_w * near_cost
+        if stall_tracker is not None:
+            score += stall_tracker.penalty((gx, gy), now)
         if gain is not None:
             score -= float(cfg.get('frontier_gain_weight_m', 3.0)) * min(gain, 30.0) / 30.0
         if prev_goal is not None and math.hypot(gx - prev_goal[0], gy - prev_goal[1]) <= 3.0:
@@ -811,6 +824,270 @@ class FailureBook:
     def reset(self):
         """Give the cooling-down goals another chance now (the costmap may have changed); dropped places stay out."""
         self.marks = [m for m in self.marks if math.isinf(m[2])]
+
+
+class FrontierStallTracker:
+    """Tracks repeated frontier approaches that add no newly mapped or newly heard area (H12).
+
+    Prevents exploration from looping indefinitely at foothill dead-ends (whose far side stays
+    slightly unseen behind a steep lip) while never penalizing legitimate multi-leg transit across
+    already-mapped ground toward a distant frontier (e.g., driving across the lower road to climb
+    the switchback).
+
+    Each tracked region (`region_radius` m) accumulates `no_gain_count` when:
+      - an attempt finishes near the frontier (`SUCCEEDED` / `HANDOFF` or `d_end <= arrive_radius`)
+        with `delta_mapped_m2 + delta_heard_m2 < min_gain_m2`,
+      - an attempt stalls/fails without making forward progress (`d_start - d_end < progress_min_m`)
+        and without gain, or
+      - the rover bounces back to a region after switching away to another region without gain.
+    Any real gain (`>= min_gain_m2`) resets the region's streak. After `max_stalls` no-gain visits,
+    the region enters cooldown (`cooldown_sec`, escalating by `backoff_factor`, dropped after
+    `max_cycles` cooldown rounds).
+    """
+
+    def __init__(self, region_radius=4.0, min_gain_m2=2.0, arrive_radius=3.5, progress_min_m=2.0,
+                 penalty_per_stall_m=8.0, max_stalls=2, cooldown_sec=180.0, backoff_factor=3.0,
+                 max_cycles=2):
+        self.region_radius = float(region_radius)
+        self.min_gain_m2 = float(min_gain_m2)
+        self.arrive_radius = float(arrive_radius)
+        self.progress_min_m = float(progress_min_m)
+        self.penalty_per_stall_m = float(penalty_per_stall_m)
+        self.max_stalls = max(1, int(max_stalls))
+        self.cooldown_sec = float(cooldown_sec)
+        self.backoff_factor = float(backoff_factor)
+        self.max_cycles = max(1, int(max_cycles))
+        self.regions = []      # [{'x', 'y', 'stalls', 'cycles', 'until', 'id'}]
+        self._next_id = 1
+        self._active_region_id = None
+        self._visited_ids = set()
+
+    def _find_region(self, xy):
+        x, y = float(xy[0]), float(xy[1])
+        best, best_d = None, self.region_radius
+        for r in self.regions:
+            d = math.hypot(r['x'] - x, r['y'] - y)
+            if d <= best_d:
+                best, best_d = r, d
+        return best
+
+    def _get_or_create(self, xy):
+        reg = self._find_region(xy)
+        if reg is None:
+            reg = {'id': self._next_id, 'x': float(xy[0]), 'y': float(xy[1]),
+                   'stalls': 0, 'cycles': 0, 'until': -math.inf}
+            self._next_id += 1
+            self.regions.append(reg)
+        return reg
+
+    def record_attempt(self, goal_xy, start_xy, end_xy, res, delta_mapped_m2, delta_heard_m2, now):
+        """Record one completed frontier leg. Returns `(stalled: bool, cooled_down: bool)`."""
+        if res == 'CALL':
+            return False, False
+        reg = self._get_or_create(goal_xy)
+        prev_active = self._active_region_id
+        switched_back = (prev_active is not None and prev_active != reg['id']
+                         and reg['id'] in self._visited_ids)
+        self._active_region_id = reg['id']
+        self._visited_ids.add(reg['id'])
+
+        gain = max(0.0, float(delta_mapped_m2)) + max(0.0, float(delta_heard_m2))
+        if gain >= self.min_gain_m2:
+            reg['stalls'] = 0
+            reg['until'] = -math.inf
+            return False, False
+
+        d_start = math.hypot(float(goal_xy[0]) - float(start_xy[0]), float(goal_xy[1]) - float(start_xy[1]))
+        d_end = math.hypot(float(goal_xy[0]) - float(end_xy[0]), float(goal_xy[1]) - float(end_xy[1]))
+        approached = d_start - d_end
+        arrived = (res in ('SUCCEEDED', 'HANDOFF')) or (d_end <= self.arrive_radius)
+        # Forward mid-transit LISTEN leg toward a frontier (first visit or continued transit): never penalize!
+        if res == 'LISTEN' and not arrived and approached >= self.progress_min_m and not switched_back:
+            return False, False
+
+        # Count a no-gain stall when arriving/handing off without gain, failing/stalling, or bouncing back
+        stalled = arrived or (approached < self.progress_min_m) or switched_back or (res not in ('LISTEN',))
+        if not stalled:
+            return False, False
+
+        reg['stalls'] += 1
+        reg['x'] = 0.5 * (reg['x'] + float(goal_xy[0]))
+        reg['y'] = 0.5 * (reg['y'] + float(goal_xy[1]))
+        cooled = False
+        if reg['stalls'] >= self.max_stalls:
+            reg['cycles'] += 1
+            if reg['cycles'] >= self.max_cycles:
+                reg['until'] = math.inf
+            else:
+                cool = self.cooldown_sec * (self.backoff_factor ** (reg['cycles'] - 1))
+                reg['until'] = float(now) + cool
+            reg['stalls'] = 0
+            cooled = True
+        return True, cooled
+
+    def is_cooled_down(self, xy, now):
+        now = float(now)
+        return any(now < r['until'] and math.hypot(r['x'] - float(xy[0]), r['y'] - float(xy[1])) <= self.region_radius
+                   for r in self.regions)
+
+    def penalty(self, xy, now):
+        now = float(now)
+        pen = 0.0
+        for r in self.regions:
+            if math.hypot(r['x'] - float(xy[0]), r['y'] - float(xy[1])) <= self.region_radius:
+                if now < r['until']:
+                    return math.inf
+                pen = max(pen, r['stalls'] * self.penalty_per_stall_m)
+        return pen
+
+    def retryable(self, now):
+        now = float(now)
+        return any(now < r['until'] < math.inf for r in self.regions)
+
+    def reset(self):
+        """Release temporary cooldowns (e.g. end-of-mission cooldown reset) while keeping dropped regions out."""
+        for r in self.regions:
+            if not math.isinf(r['until']):
+                r['until'] = -math.inf
+                r['stalls'] = 0
+
+
+def select_best_reachable(candidates, plan_fn, robot_xy=None, extra_cost=None, fast_accept=False,
+                          max_checks=4, endpoint_tol_m=0.6, first_reachable=False):
+    """Evaluate `plan_fn(x, y)` across up to `max_checks` candidates and pick the best reachable one.
+
+    - When `first_reachable=True` (priority-ordered staged homing): returns the first candidate for
+      which `plan_fn` succeeds, preserving priority order instead of letting nearby breadcrumbs hijack
+      farther progressive goals.
+    - Otherwise: compares true weighted path cost `L + extra_cost(cand, rank)` across up to
+      `max_checks` candidates. When `fast_accept=True` and `robot_xy` is provided, early-return is
+      ONLY allowed once `best_cost <= min(lb_j for j > rank)` where
+      `lb_j = max(0, straight_dist(j) - endpoint_tol_m) + extra_cost(cand_j, j)` is a rigorous
+      admissible lower bound on every remaining candidate's total cost. This guarantees the exact
+      same optimum as full top-K evaluation and eliminates H12's straight-line-ratio ping-ponging.
+    """
+    checked = list(candidates[:int(max_checks)])
+    if not checked:
+        return None, None
+    if first_reachable:
+        for cand in checked:
+            L = plan_fn(cand[0], cand[1])
+            if L is not None:
+                return cand, float(L)
+        return None, None
+
+    extras = [float(extra_cost(c, i)) if extra_cost is not None else 0.0 for i, c in enumerate(checked)]
+    lbs = None
+    if fast_accept and robot_xy is not None:
+        rx, ry = float(robot_xy[0]), float(robot_xy[1])
+        tol = float(endpoint_tol_m)
+        lbs = [max(0.0, math.hypot(float(c[0]) - rx, float(c[1]) - ry) - tol) + extras[i]
+               for i, c in enumerate(checked)]
+
+    best, best_cost = None, None
+    for rank, cand in enumerate(checked):
+        L = plan_fn(cand[0], cand[1])
+        if L is None:
+            continue
+        cost = float(L) + extras[rank]
+        if best_cost is None or cost < best_cost:
+            best, best_cost = (cand, float(L)), cost
+        if lbs is not None and rank + 1 < len(checked):
+            if best_cost <= min(lbs[rank + 1:]):
+                return best
+    return best if best is not None else (None, None)
+
+
+def explore_goal_extra_cost(cand, rank, committed_goal, robot_xy, cfg, resumed=False,
+                            stall_tracker=None, now=0.0):
+    """Extra cost term for `select_best_reachable` during exploration:
+    - Applies goal-commitment hysteresis to `committed_goal` so listening stops and small path-cost
+      fluctuations do not reverse direction mid-trip.
+    - Adds any regional no-gain stall penalty from `stall_tracker`.
+    """
+    cost = 0.0
+    if len(cand) >= 3 and cand[2] == 'frontier':
+        if committed_goal is not None:
+            radius = float(cfg.get('frontier_resume_radius_m', 2.0)) if resumed else 3.0
+            if math.hypot(float(cand[0]) - float(committed_goal[0]),
+                          float(cand[1]) - float(committed_goal[1])) <= radius:
+                base_bonus = float(cfg.get('frontier_commit_bonus_m', 3.0))
+                if resumed:
+                    d_cand = 0.0 if robot_xy is None else math.hypot(
+                        float(cand[0]) - float(robot_xy[0]), float(cand[1]) - float(robot_xy[1]))
+                    cost -= max(2.0 * base_bonus, min(12.0, 0.35 * d_cand))
+                else:
+                    cost -= base_bonus
+        if stall_tracker is not None:
+            pen = stall_tracker.penalty((cand[0], cand[1]), now)
+            if math.isfinite(pen):
+                cost += pen
+    return cost
+
+
+class PendingPhotoBook:
+    """Tracks acoustically located frogs waiting for a reachable camera viewpoint (F16 regression).
+
+    Guarantees two invariants across repeated photo attempts and abort/end-of-mission flushes:
+      1. Any deferred frog stays in `self.entries` AND masked in `known` until it is explicitly
+         finalized (recorded or rejected at a reached viewpoint). Re-deferring an existing entry
+         after a failed second attempt NEVER drops it from `self.entries`.
+      2. While a viewpoint attempt is in progress, `begin_attempt` unmasks `entry['known']` so the
+         frog's calls reach viewpoint listening, while keeping `entry` recoverable if the attempt
+         fails or raises (`finish_attempt(..., resolved=False)` restores both `entries` and `known`).
+    """
+
+    def __init__(self):
+        self.entries = []
+        self._seq = 0
+
+    def defer(self, tracker, steps, hunt_s, now, pose_xy, known, entry=None):
+        """Add or update a pending-photo entry and ensure it is in BOTH `self.entries` and `known`."""
+        tri = tracker.triangulate()
+        pos = list(tri['pos'])
+        if entry is None:
+            self._seq += 1
+            entry = {
+                'tracker': tracker,
+                'steps': steps,
+                'hunt_s': hunt_s,
+                'attempts': 0,
+                'known': {
+                    'id': f'photo_pending_{self._seq}',
+                    'pos': list(pos),
+                    'source_level_db': tri.get('source_level_db'),
+                    'visually_confirmed': False,
+                    'photo_pending': True,
+                },
+            }
+        entry['pos'] = list(pos)
+        entry['known']['pos'] = list(pos)
+        entry['attempts'] += 1
+        entry['t_try'] = float(now)
+        entry['xy_try'] = (float(pose_xy[0]), float(pose_xy[1])) if pose_xy is not None else (float('nan'), float('nan'))
+        if all(e is not entry for e in self.entries):
+            self.entries.append(entry)
+        if known is not None and all(k is not entry['known'] for k in known):
+            known.append(entry['known'])
+        return entry
+
+    def release(self, entry, known):
+        """Remove `entry` from `self.entries` and its mask from `known`."""
+        if known is not None:
+            known[:] = [k for k in known if k is not entry['known']]
+        self.entries[:] = [e for e in self.entries if e is not entry]
+
+    def unmask(self, entry, known):
+        """Temporarily unmask `entry['known']` during a viewpoint attempt without dropping `entry`."""
+        if known is not None:
+            known[:] = [k for k in known if k is not entry['known']]
+
+    def ensure_masked(self, entry, known):
+        """Restore `entry` in `self.entries` and its mask in `known` (e.g. on aborted attempt)."""
+        if all(e is not entry for e in self.entries):
+            self.entries.append(entry)
+        if known is not None and all(k is not entry['known'] for k in known):
+            known.append(entry['known'])
 
 
 def resume_first(cands, robot_xy, resume_xy, radius=2.0, switch_ratio=0.5):
@@ -1548,18 +1825,19 @@ def next_home_waypoints(robot_xy, home_xy, breadcrumbs, grid, cfg, failed=None):
                     continue
                 pt = snapped
             retrace_pts.append(pt)
-        # Immediate steps back along the driven trail first (guaranteed reachable around hairpins), then longer hops
-        added_ret = 0
-        for pt in retrace_pts:
-            if _add_cand(pt, sep=2.5):
-                added_ret += 1
-                if added_ret >= 3:
-                    break
+        # Prefer farther steps back along the driven trail first (fewer stages around a long switchback),
+        # keeping immediate steps right behind them as fallback if a long jump is blocked.
         added_far_ret = 0
         for pt in reversed(retrace_pts):
             if _add_cand(pt, sep=3.0):
                 added_far_ret += 1
                 if added_far_ret >= 2:
+                    break
+        added_ret = 0
+        for pt in retrace_pts:
+            if _add_cand(pt, sep=2.5):
+                added_ret += 1
+                if added_ret >= 3:
                     break
 
     # 2) Known-free frontier staging point along ray toward home (bridges `-1` gaps ~4.5 m at a time)

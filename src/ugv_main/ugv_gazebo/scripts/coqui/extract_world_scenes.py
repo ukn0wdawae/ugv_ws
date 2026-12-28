@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extract compact 3D terrain elevation grids and real vegetation/tree/bush candidate catalogs
-from `forest_coqui_survey.world`, `hill_coqui_survey.world`, and `park_coqui_survey.world`
-into `ugv_audio/config/sim_truth/world_scenes.npz`.
+from `forest_coqui_survey.world`, `hill_coqui_survey.world`, `park_coqui_survey.world`, and
+`lake_coqui_survey.world` into `ugv_audio/config/sim_truth/world_scenes.npz`.
 
 Why this exists:
   In `forest_coqui_survey.world`, the pine and bush `.obj` meshes (`pine_1..6`) have 10-37 m vertex
@@ -919,9 +919,246 @@ def extract_park(world_path, model_roots, cache):
     }
 
 
+def _point_in_poly_2d(px, py, poly):
+    """Ray-casting point-in-polygon test for an (N, 2) closed/open vertex ring."""
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i, 0]), float(poly[i, 1])
+        xj, yj = float(poly[j, 0]), float(poly[j, 1])
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _extract_mesh_boundary_xy(verts_world, faces):
+    """Extract ordered outer boundary XY polygon from a surface mesh (edges belonging to 1 triangle)."""
+    from collections import Counter
+    edge_cnt = Counter()
+    for a, b, c in faces:
+        for u, v in ((int(a), int(b)), (int(b), int(c)), (int(c), int(a))):
+            edge_cnt[(min(u, v), max(u, v))] += 1
+    b_idx = sorted(set(k for (u, v), cnt in edge_cnt.items() if cnt == 1 for k in (u, v)))
+    if len(b_idx) < 3:
+        return np.zeros((0, 2), dtype=np.float64)
+    pts = verts_world[b_idx, :2]
+    ctr = np.mean(pts, axis=0)
+    ang = np.arctan2(pts[:, 1] - ctr[1], pts[:, 0] - ctr[0])
+    return pts[np.argsort(ang)]
+
+
+def extract_lake(world_path, model_roots, cache):
+    """Extract terrain elevation, water basin mask/keep-out, shoreline mud polygons,
+    and dry-land vegetation/tree/bush candidates for `lake_coqui_survey.world`."""
+    world, state_m, state_l = parse_world_state(world_path)
+
+    # 1. Exact terrain height grid (`terreno_lago`) with explicit water-hole detection
+    m_ter = world.find("model[@name='terreno_lago']")
+    Tm_ter = state_m.get('terreno_lago', pose_to_mat(m_ter.findtext('pose')))
+    l_ter = m_ter.find('link')
+    Tl_ter = state_l.get(('terreno_lago', l_ter.attrib['name']), Tm_ter @ pose_to_mat(l_ter.findtext('pose')))
+    col_ter = l_ter.find('collision')
+    v_ter, f_ter = load_mesh(col_ter.findtext('geometry/mesh/uri'), model_roots, cache)
+    vw_ter = transform_mesh(v_ter, Tl_ter, col_ter)
+
+    xs = np.arange(-49.5, 49.0 + 1e-6, 0.50)
+    ys = np.arange(-24.5, 24.5 + 1e-6, 0.50)
+    hits = rasterize_max_z_hits(vw_ter[f_ter], xs, ys)
+    elev = rasterize_max_z(vw_ter[f_ter], xs, ys)
+
+    # 2. Lake water box (`lago`) elevation & open-water mask
+    m_lag = world.find("model[@name='lago']")
+    Tm_lag = state_m.get('lago', pose_to_mat(m_lag.findtext('pose')))
+    l_lag = m_lag.find('link')
+    Tl_lag = state_l.get(('lago', l_lag.attrib['name']), Tm_lag @ pose_to_mat(l_lag.findtext('pose')))
+    bsize = [float(s) for s in l_lag.findtext('visual/geometry/box/size').split()]
+    wcx, wcy, wcz = float(Tl_lag[0, 3]), float(Tl_lag[1, 3]), float(Tl_lag[2, 3])
+    water_z = wcz + 0.5 * bsize[2]
+    wx0, wx1 = wcx - 0.5 * bsize[0], wcx + 0.5 * bsize[0]
+    wy0, wy1 = wcy - 0.5 * bsize[1], wcy + 0.5 * bsize[1]
+
+    in_wbox = (xs[None, :] >= wx0) & (xs[None, :] <= wx1) & (ys[:, None] >= wy0) & (ys[:, None] <= wy1)
+    water_mask = (((~np.isfinite(hits)) & in_wbox) | (in_wbox & (hits < water_z + 0.02))).astype(np.uint8)
+    # Set water cells in elevation grid to exact water surface height while preserving all land heights
+    elev_out = elev.copy()
+    elev_out[water_mask > 0] = np.float32(water_z)
+    gz = lambda x, y: interp_grid(elev_out, xs[0], ys[0], 0.50, 0.50, x, y)  # noqa: E731
+
+    wy_idx, wx_idx = np.where(water_mask > 0)
+    water_xy = np.column_stack([xs[wx_idx], ys[wy_idx]]) if len(wx_idx) else np.zeros((0, 2), dtype=np.float64)
+
+    def dist_to_water(px, py):
+        if len(water_xy) == 0:
+            return 1e9
+        return float(np.min(np.hypot(water_xy[:, 0] - px, water_xy[:, 1] - py)))
+
+    # 3. Extract trees, bushes, grass, and terrain-conforming mud patches
+    xmin, xmax, ymin, ymax = -48.0, 48.0, -23.5, 23.5
+    trunks = []         # (cx, cy, r_bark, tid, vw)
+    bush_obs = []       # (cx, cy, r_b, bid)
+    bush_cands = []     # [x, y, z, bush_group_id]
+    tree_perches = []   # [x, y, z, yaw, tree_group_id]
+    grass_cands = []    # [x, y, z]
+    mud_polys = []      # list of (N_v, 2) world XY polygons
+    tid_seq, bid_seq = 0, 100
+
+    for m in world.findall('model'):
+        mn = m.attrib.get('name', '')
+        if mn in ('terreno_lago', 'lago', 'postescable'):
+            continue
+        Tm = state_m.get(mn, pose_to_mat(m.findtext('pose')))
+        for l in m.findall('link'):
+            ln = l.attrib.get('name', '')
+            Tl = state_l.get((mn, ln), Tm @ pose_to_mat(l.findtext('pose')))
+            for vel in l.findall('visual'):
+                uri = vel.findtext('geometry/mesh/uri') or ''
+                if not uri or 'crown' in uri:
+                    continue
+                verts, faces = load_mesh(uri, model_roots, cache)
+                vw = transform_mesh(verts, Tl, vel)
+                if mn.startswith('mud_patch') or 'lake_mud_patches' in uri:
+                    poly = _extract_mesh_boundary_xy(vw, faces)
+                    if len(poly) >= 3:
+                        mud_polys.append(poly)
+                    continue
+                cx, cy = float(np.median(vw[:, 0])), float(np.median(vw[:, 1]))
+                if not (xmin <= cx <= xmax and ymin <= cy <= ymax):
+                    continue
+                if 'bark8' in uri:
+                    base_gz = gz(cx, cy)
+                    sl = vw[(vw[:, 2] >= base_gz + 0.30) & (vw[:, 2] <= base_gz + 2.30)]
+                    if len(sl) < 4:
+                        continue
+                    tcx, tcy = float(np.median(sl[:, 0])), float(np.median(sl[:, 1]))
+                    tr = max(float(np.percentile(np.hypot(sl[:, 0] - tcx, sl[:, 1] - tcy), 88)), 0.22)
+                    trunks.append((tcx, tcy, tr, tid_seq, vw))
+                    tid_seq += 1
+                elif 'arbusto3' in uri or 'dry_bush' in uri:
+                    r_b = max(float(np.percentile(np.hypot(vw[:, 0] - cx, vw[:, 1] - cy), 85)), 0.35)
+                    bush_obs.append((cx, cy, r_b, bid_seq))
+                    bid_seq += 1
+                elif 'altaniv' in uri:
+                    grass_cands.append((cx, cy))
+
+    def in_any_mud(px, py, pad=0.45):
+        for poly in mud_polys:
+            if _point_in_poly_2d(px, py, poly):
+                return True
+            if pad > 0.0 and float(np.min(np.hypot(poly[:, 0] - px, poly[:, 1] - py))) < pad:
+                return True
+        return False
+
+    def is_clear_dry_ground(px, py, pad=0.45, water_pad=1.6):
+        if not (xmin <= px <= xmax and ymin <= py <= ymax):
+            return False
+        if dist_to_water(px, py) < water_pad:
+            return False
+        if in_any_mud(px, py, pad=0.45):
+            return False
+        if any(math.hypot(px - tcx, py - tcy) < tr + pad for tcx, tcy, tr, _, _ in trunks):
+            return False
+        if any(math.hypot(px - bcx, py - bcy) < br + pad * 0.7 for bcx, bcy, br, _ in bush_obs):
+            return False
+        return True
+
+    # Dry-land bush interior candidates (never underwater or in mud)
+    for bcx, bcy, _br, bid in bush_obs:
+        if dist_to_water(bcx, bcy) >= 1.8 and not in_any_mud(bcx, bcy, pad=0.5):
+            bush_cands.append([round(bcx, 3), round(bcy, 3), round(gz(bcx, bcy), 3), float(bid)])
+
+    # Dry-land tall-grass candidates
+    clean_grass = []
+    for gx, gy in grass_cands:
+        if is_clear_dry_ground(gx, gy, pad=0.40, water_pad=1.6):
+            clean_grass.append([round(gx, 3), round(gy, 3), round(gz(gx, gy), 3)])
+
+    # Upright `tree_8` bark perches at 1.45..2.15 m above ground, facing clear dry-land camera vantages
+    for tcx, tcy, _tr, tid, vw in trunks:
+        if dist_to_water(tcx, tcy) < 1.8:
+            continue
+        base_gz = gz(tcx, tcy)
+        for dh in (1.45, 1.85, 2.15):
+            target_z = base_gz + dh
+            sl = vw[(vw[:, 2] >= target_z - 0.28) & (vw[:, 2] <= target_z + 0.28)]
+            if len(sl) < 4:
+                continue
+            scx, scy = float(np.median(sl[:, 0])), float(np.median(sl[:, 1]))
+            sr = max(float(np.percentile(np.hypot(sl[:, 0] - scx, sl[:, 1] - scy), 90)), 0.18)
+            for k in range(8):
+                ang = 2.0 * math.pi * k / 8.0
+                vx, vy = scx + 2.2 * math.cos(ang), scy + 2.2 * math.sin(ang)
+                if not is_clear_dry_ground(vx, vy, pad=0.45, water_pad=1.6):
+                    continue
+                fx = scx + (sr + 0.035) * math.cos(ang)
+                fy = scy + (sr + 0.035) * math.sin(ang)
+                if xmin <= fx <= xmax and ymin <= fy <= ymax:
+                    tree_perches.append([round(fx, 3), round(fy, 3), round(target_z, 3),
+                                         round(ang, 3), float(tid)])
+
+    # Obstacles: trees (0.0), bushes (1.0), water keep-out discs (3.0), mud keep-out discs (4.0)
+    obs_list = [[round(tcx, 3), round(tcy, 3), round(tr, 3), 0.0] for tcx, tcy, tr, _, _ in trunks]
+    obs_list += [[round(bcx, 3), round(bcy, 3), round(br, 3), 1.0] for bcx, bcy, br, _ in bush_obs]
+
+    # Dense water keep-out discs across the entire `lago` basin (1.8 m spacing, r = 2.0 m -> 100% coverage)
+    kept_water = []
+    for wy_i, wx_i in zip(wy_idx, wx_idx):
+        px, py = float(xs[wx_i]), float(ys[wy_i])
+        if all(math.hypot(px - kx, py - ky) >= 1.8 for kx, ky in kept_water):
+            kept_water.append((px, py))
+            obs_list.append([round(px, 3), round(py, 3), 2.0, 3.0])
+
+    # Mud keep-out discs so randomized frogs never spawn inside mud flats
+    for poly in mud_polys:
+        px0, py0 = float(poly[:, 0].min()), float(poly[:, 1].min())
+        px1, py1 = float(poly[:, 0].max()), float(poly[:, 1].max())
+        kept_m = []
+        for py in np.arange(py0, py1 + 1e-6, 0.75):
+            for px in np.arange(px0, px1 + 1e-6, 0.75):
+                if _point_in_poly_2d(px, py, poly):
+                    if all(math.hypot(px - kx, py - ky) >= 1.1 for kx, ky in kept_m):
+                        kept_m.append((px, py))
+                        obs_list.append([round(float(px), 3), round(float(py), 3), 1.05, 4.0])
+
+    # Pack mud polygons into a uniform (M, N_verts, 2) float64 array
+    if mud_polys:
+        n_v = max(len(p) for p in mud_polys)
+        mud_arr = np.zeros((len(mud_polys), n_v, 2), dtype=np.float64)
+        for i, p in enumerate(mud_polys):
+            if len(p) == n_v:
+                mud_arr[i] = p
+            else:
+                idx_res = np.linspace(0, len(p) - 1, n_v).astype(np.int64)
+                mud_arr[i] = p[idx_res]
+    else:
+        mud_arr = np.zeros((0, 0, 2), dtype=np.float64)
+
+    return {
+        'lake_grid_z': elev_out,
+        'lake_grid_meta': np.array([xs[0], ys[0], 0.50, 0.50], dtype=np.float64),
+        'lake_water_mask': water_mask,
+        'lake_water_z': np.array([water_z], dtype=np.float64),
+        'lake_water_box': np.array([wx0, wx1, wy0, wy1, water_z], dtype=np.float64),
+        'lake_mud_polygons': mud_arr,
+        'lake_bushes': np.asarray(bush_cands, dtype=np.float64).reshape(-1, 4),
+        'lake_tree_tops': np.zeros((0, 6), dtype=np.float64),
+        'lake_tree_perches': np.asarray(tree_perches, dtype=np.float64).reshape(-1, 5),
+        'lake_grass': np.asarray(clean_grass, dtype=np.float64).reshape(-1, 3),
+        'lake_obstacles': np.asarray(obs_list, dtype=np.float64).reshape(-1, 4),
+    }
+
+
 def _default_park_world():
     survey_w = os.path.join(UGV_GAZEBO, 'worlds', 'park_coqui_survey.world')
     return survey_w if os.path.isfile(survey_w) else os.path.join(UGV_GAZEBO, 'worlds', 'legacy_code', 'park.world')
+
+
+def _default_lake_world():
+    survey_w = os.path.join(UGV_GAZEBO, 'worlds', 'lake_coqui_survey.world')
+    return survey_w if os.path.isfile(survey_w) else os.path.join(UGV_GAZEBO, 'worlds', 'legacy_code', 'lake.world')
 
 
 def main():
@@ -929,6 +1166,7 @@ def main():
     ap.add_argument('--forest-world', default=os.path.join(UGV_GAZEBO, 'worlds', 'forest_coqui_survey.world'))
     ap.add_argument('--hill-world', default=os.path.join(UGV_GAZEBO, 'worlds', 'hill_coqui_survey.world'))
     ap.add_argument('--park-world', default=_default_park_world())
+    ap.add_argument('--lake-world', default=_default_lake_world())
     ap.add_argument('--model-root', action='append', default=[], help='additional Gazebo model root directory')
     ap.add_argument('--out', default=DEFAULT_OUT)
     a = ap.parse_args()
@@ -939,6 +1177,7 @@ def main():
     data.update(extract_forest(a.forest_world, roots, cache))
     data.update(extract_hill(a.hill_world, roots, cache))
     data.update(extract_park(a.park_world, roots, cache))
+    data.update(extract_lake(a.lake_world, roots, cache))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     np.savez_compressed(a.out, **data)
     sz_kb = os.path.getsize(a.out) / 1024.0

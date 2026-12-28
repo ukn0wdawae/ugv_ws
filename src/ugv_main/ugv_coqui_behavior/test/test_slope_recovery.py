@@ -271,3 +271,81 @@ def test_uphill_climb_entry_does_not_retrace_uphill_and_blocks_boulder_on_retrac
     # Excessive side-hill roll -> refuses uphill retrace
     s_roll = sr.imu_slope_info(*rpy_to_quat(math.radians(27.0), math.radians(15.0), 0.0))
     assert sr.should_retrace_uphill((0.0, 0.0, 9.5, 0.0), (-1.0, 0.0, 10.0), s_roll)[0] is False
+
+
+def test_road_aware_descent_follows_switchback_road_instead_of_diving_off_cliff():
+    """Regression for hill run H9: on a switchback road cut into a steep hillside, steepest IMU
+    downhill points off the road edge (-Y) into a 35 deg cliff (`terrain_grid == 100`, while
+    `obs_grid == 0` because smooth steep dirt has no step obstacle).
+    1) With `terrain_grid=None`, existing steepest-fall-line behavior is unchanged.
+    2) With `terrain_grid`, `choose_descent_cmd` follows the low-cost road downhill (+X) instead of
+       driving off the cliff edge (-Y), both in single-step and closed-loop descent.
+    3) Even angled nose-toward-cliff on the shoulder, road-aware descent reverses down the road
+       instead of diving nose-first into the cliff.
+    4) On a uniform cost=100 hillside with no road nearby, it still descends straight down fall-line."""
+    obs_g = make_grid(size=24.0, origin=(-6.0, -12.0), res=0.10)  # smooth dirt: no rocks/steps (all 0)
+    terr_g = make_grid(size=24.0, origin=(-6.0, -12.0), res=0.10)
+    yy, xx = np.mgrid[0:terr_g.height, 0:terr_g.width]
+    X = terr_g.origin_x + (xx + 0.5) * terr_g.resolution
+    Y = terr_g.origin_y + (yy + 0.5) * terr_g.resolution
+    # Switchback road strip y in [-1.2, +1.2] with low graded slope cost=22; steep 35 deg cliff south
+    # (y < -1.2, cost=100) and steep bank north (y > +1.2, cost=100); flat landing beyond x >= 6.0 (cost=0)
+    terr_g.data[:, :] = 100
+    terr_g.data[(Y >= -1.2) & (Y <= 1.2)] = 22
+    terr_g.data[X >= 6.0] = 0
+
+    # Steepest world fall-line points mostly off the road edge (-Y) with a gentle downhill component along +X
+    # World downhill unit vector = (0.38, -0.925) (~68 deg off the road!)
+    w_dx, w_dy = 0.38, -0.925
+
+    def _sinfo(yaw, tilt=26.0):
+        bx = math.cos(yaw) * w_dx + math.sin(yaw) * w_dy
+        by = -math.sin(yaw) * w_dx + math.cos(yaw) * w_dy
+        return {'tilt_deg': tilt, 'roll_deg': 14.0, 'pitch_deg': 10.0,
+                'down_x': bx, 'down_y': by, 'down_angle': math.atan2(by, bx)}
+
+    # 1) Single-step comparison facing along the road (yaw=0) on the outer lane (y=-0.6, 0.6 m from cliff):
+    #    Without terrain_grid -> steers sharply right (wz < -0.45) off the road toward -Y cliff!
+    vx_raw, wz_raw, sign_raw, _ = sr.choose_descent_cmd(_sinfo(0.0), (0.0, -0.6, 0.0), obs_g)
+    assert sign_raw == +1 and wz_raw < -0.45
+    #    With terrain_grid -> stays straight/gentle along the low-cost road (+X), avoiding the -Y cliff!
+    vx_rd, wz_rd, sign_rd, dbg_rd = sr.choose_descent_cmd(
+        _sinfo(0.0), (0.0, -0.6, 0.0), obs_g, terrain_grid=terr_g)
+    assert sign_rd == +1 and vx_rd > 0.12 and abs(wz_rd) < 0.25
+    assert dbg_rd['outer_terrain_cost'] <= 30.0
+
+    # 2) Closed-loop switchback descent: starts at (0.0, -0.5) near south shoulder, reaches flat landing x >= 6.0
+    #    while staying safely inside the road corridor (y > -1.10) instead of falling off the cliff at y = -1.2!
+    x, y, yaw = 0.0, -0.5, -0.20
+    sign, prev_wz = None, 0.0
+    min_y = y
+    for _ in range(350):
+        if x >= 6.0:
+            break
+        vx, wz, sign, dbg = sr.choose_descent_cmd(
+            _sinfo(yaw), (x, y, yaw), obs_g, prev_sign=sign, prev_wz=prev_wz, terrain_grid=terr_g)
+        assert not dbg['blocked']
+        prev_wz = wz
+        x += vx * math.cos(yaw) * 0.1
+        y += vx * math.sin(yaw) * 0.1
+        yaw = sp.wrap(yaw + wz * 0.1)
+        min_y = min(min_y, y)
+    assert x >= 6.0, f'failed to descend along switchback road to flat landing; ended at ({x:.2f}, {y:.2f})'
+    assert min_y > -1.10, f'drove too close to / off switchback cliff edge (min_y={min_y:.2f})'
+
+    # 3) Angled nose-toward-cliff on the south road shoulder (y=-0.95, yaw=-140 deg: nose points SW downhill
+    #    off the y=-1.2 cliff with down_x=0.30 > 0.25, tail points NE back onto the road +X!): primary nose-down
+    #    (+1) enters cliff cost=100, so road-aware direction safeguard reverses (-1) onto the low-cost road instead!
+    s_nose_cliff = _sinfo(math.radians(-140.0))  # down_x = 0.30 > 0.25 (primary=+1 points into cliff!)
+    assert s_nose_cliff['down_x'] > 0.25
+    vx_rev, _, sign_rev, dbg_rev = sr.choose_descent_cmd(
+        s_nose_cliff, (0.0, -0.95, math.radians(-140.0)), obs_g, terrain_grid=terr_g)
+    assert sign_rev == -1 and vx_rev < 0.0 and dbg_rev['outer_terrain_cost'] < 50.0
+
+    # 4) Uniform steep hillside (terrain_grid=100 everywhere, no road): falls back to clean fall-line descent
+    terr_uniform = make_grid(size=20.0, origin=(-10.0, -10.0), res=0.10)
+    terr_uniform.data[:, :] = 100
+    s_straight = sr.imu_slope_info(*rpy_to_quat(0.0, math.radians(30.0)))
+    vx_u, wz_u, sign_u, dbg_u = sr.choose_descent_cmd(
+        s_straight, (0.0, 0.0, 0.0), obs_g, terrain_grid=terr_uniform)
+    assert sign_u == +1 and vx_u > 0.15 and abs(wz_u) < 0.15 and not dbg_u['blocked']

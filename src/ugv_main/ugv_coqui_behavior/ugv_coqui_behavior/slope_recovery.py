@@ -42,6 +42,8 @@ SLOPE_DEFAULTS = {
     'slope_descent_lookahead_m': 1.60,  # arc rollout distance for boulder avoidance
     'slope_descent_lethal_cost': 70,    # obstacle_grid cost >= this is treated as a physical obstacle
     'slope_descent_allow_unknown': False,  # never blindly drive downhill into unseen ground / drop-offs
+    'slope_descent_road_weight': 3.2,      # low-cost road preference when local terrain_grid is provided (H9)
+    'slope_descent_unknown_terrain_cost': 75.0,  # effective cost of unknown terrain_grid cells during road-aware descent
     'slope_descent_max_sec': 35.0,      # safety time cap for one controlled descent
     'slope_descent_max_dist_m': 6.0,    # safety distance cap for one controlled descent
     # Provenance-aware uphill reverse-retrace when cresting downhill off a plateau/ridge lip
@@ -402,7 +404,7 @@ def _arc_point(v, wz, s):
 
 
 def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_wz=0.0, cfg=None,
-                       survey_area=None, area_margin_m=1.0, obs_to_map=None):
+                       survey_area=None, area_margin_m=1.0, obs_to_map=None, terrain_grid=None):
     """Choose a slow, obstacle-avoiding (vx, wz) command to descend along the IMU fall line.
 
     Never commands an in-place skid-steer spin: always moves steadily forward (+1) or in reverse (-1)
@@ -411,6 +413,10 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
 
     `obs_to_map`: optional (tx, ty, yaw_rad) rigid 2D transform from obs_grid frame -> map frame so
     `survey_area` (always in map frame) is strictly enforced even when obs_grid is in odom frame.
+    `terrain_grid`: optional local graded traversability Grid (same frame as `obs_grid`, e.g.
+    `/terrain_traversability/grid`). When provided, candidate arcs also evaluate mean/outer terrain
+    cost and prefer staying on low-cost drivable road/trail while still descending instead of steering
+    off a switchback road edge into steep 80-100 hillside drop-offs (H9).
 
     Returns (vx, wz, drive_sign, debug_dict).
     """
@@ -432,6 +438,8 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
     look_d = float(c['slope_descent_lookahead_m'])
     lethal = int(c['slope_descent_lethal_cost'])
     allow_unknown = bool(c.get('slope_descent_allow_unknown', False))
+    road_w = float(c.get('slope_descent_road_weight', 3.2))
+    unk_terr_cost = float(c.get('slope_descent_unknown_terrain_cost', 75.0))
     steps_s = np.arange(0.15, look_d + 1e-6, 0.12)
     wz_samples = np.linspace(-wz_max, wz_max, 19)
 
@@ -461,6 +469,9 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
             wide_d = look_d
             soft_sum = 0.0
             soft_n = 0
+            terr_sum = 0.0
+            terr_n = 0
+            outer_terr_max = None
             dir_pt = None
             for s in steps_s:
                 sf = float(s)
@@ -483,6 +494,16 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
                 if mc > 0:
                     soft_sum += mc
                 soft_n += 1
+                if terrain_grid is not None:
+                    tc = _disc_max_cost(terrain_grid, wx, wy, r_obs)
+                    twc = _disc_max_cost(terrain_grid, wx, wy, r_wide)
+                    tc_eff = unk_terr_cost if tc < 0 else float(tc)
+                    twc_eff = unk_terr_cost if twc < 0 else float(twc)
+                    tval = 0.70 * tc_eff + 0.30 * twc_eff
+                    terr_sum += tval
+                    terr_n += 1
+                    if sf >= 0.45:
+                        outer_terr_max = tc_eff if outer_terr_max is None else max(outer_terr_max, tc_eff)
                 if sf <= 0.85:
                     dir_pt = (bx, by)
             if clear_d < stop_d or dir_pt is None:
@@ -494,11 +515,19 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
             if down_align < min_align:
                 continue
             mean_soft = (soft_sum / soft_n) if soft_n else 0.0
+            terr_pen = 0.0
+            mean_terr = 0.0
+            outer_terr = 0.0
+            if terrain_grid is not None and terr_n > 0:
+                mean_terr = terr_sum / terr_n
+                outer_terr = mean_terr if outer_terr_max is None else outer_terr_max
+                terr_pen = road_w * (0.55 * mean_terr + 0.45 * outer_terr) / 100.0
             score = (
                 2.5 * down_align
                 + 1.6 * (clear_d / look_d)
                 + 0.45 * (wide_d / look_d)
                 - 0.35 * (mean_soft / 100.0)
+                - terr_pen
                 - 0.20 * (abs(wz_f) / max(wz_max, 1e-6))
                 - 0.25 * (abs(wz_f - prev_wz) / max(wz_max, 1e-6))
             )
@@ -506,13 +535,17 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
                 frac = max(0.0, min(1.0, (clear_d - stop_d) / max(look_d - stop_d, 0.2)))
                 speed = v_min + (v_max - v_min) * frac
                 scale = speed / v_max
-                best = (score, sign * speed, wz_f * scale, sign, {
+                dbg = {
                     'blocked': False,
                     'clear_dist': round(clear_d, 2),
                     'down_align': round(down_align, 2),
                     'cross_slope': allow_cross_slope,
                     'score': round(score, 3),
-                })
+                }
+                if terrain_grid is not None and terr_n > 0:
+                    dbg['terrain_cost'] = round(mean_terr, 1)
+                    dbg['outer_terrain_cost'] = round(outer_terr, 1)
+                best = (score, sign * speed, wz_f * scale, sign, dbg)
         return best
 
     # Direction selection with hysteresis (forward when nose-down, reverse when nose-up)
@@ -534,6 +567,14 @@ def choose_descent_cmd(slope_info, robot_xy_yaw, obs_grid, prev_sign=None, prev_
     # 1) Preferred direction, downhill-aligned arcs
     cand = _eval_direction(primary, allow_cross_slope=False)
     if cand is not None:
+        # Road-aware safeguard (H9): if primary steers into a steep >=80 roadside cliff/drop-off
+        # while the opposite end follows a strictly lower-cost downhill road, switch ends cleanly.
+        if terrain_grid is not None and cand[4].get('outer_terrain_cost', 0.0) >= 80.0:
+            alt_road = _eval_direction(-primary, allow_cross_slope=False)
+            if (alt_road is not None
+                    and alt_road[4].get('outer_terrain_cost', 100.0) + 15.0 < cand[4]['outer_terrain_cost']
+                    and alt_road[0] > cand[0]):
+                return alt_road[1], alt_road[2], alt_road[3], alt_road[4]
         return cand[1], cand[2], cand[3], cand[4]
 
     # 2) Preferred direction blocked straight downhill: compare wider cross-slope skirt vs reversing downhill

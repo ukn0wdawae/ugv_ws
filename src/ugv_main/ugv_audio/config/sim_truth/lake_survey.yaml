@@ -1,0 +1,40 @@
+# SIMULATION GROUND TRUTH ("answer key") for the lake-shoreline Coqui survey.
+#
+# Read ONLY by:
+#   - ugv_audio/coqui_sound_emitter (mode: survey)                -> synthesise calls at these positions
+#   - ugv_gazebo/scripts/coqui/make_lake_coqui_survey_world.py    -> place the frog models in lake_coqui_survey.world
+#   - ugv_coqui_behavior/eval_survey.py                           -> grade a finished survey
+# The robot side (mic_array_localizer, coqui_survey_node, Nav2) never reads this file and never
+# receives any of it over ROS.
+#
+# pos = frog model origin in the Gazebo world (= map/odom frame in sim). Call is emitted 5 cm above it.
+# All 6 frogs are strictly on dry land / bushes / tree trunks (never underwater or in mud).
+# z values are queried directly from terreno_lago/lago.dae and tree_8 meshes.
+world: lake_coqui_survey
+spawn: [18.0, 4.0, 4.61, 2.85]   # flat dry east-central meadow, facing WNW toward central shore & lake
+frogs:
+  - id: coqui_01
+    pos: [11.5, 1.5, 4.498]
+    habitat: open dry lakeside meadow (~7 m west of start)
+    attenuation: 1.0
+  - id: coqui_02
+    pos: [5.29, 0.77, 4.439]
+    habitat: inside tall-grass patch near central meadow
+    attenuation: 0.85
+  - id: coqui_03
+    pos: [-4.75, -3.05, 4.388]
+    habitat: inside a dense bush cluster near the central lakeshore (not traversable)
+    attenuation: 0.78
+  - id: coqui_04
+    pos: [-7.8, -9.2, 4.504]
+    habitat: behind a dry bush on the south meadow slope (bush between frog and start)
+    attenuation: 0.90
+  - id: coqui_05
+    pos: [7.967, -3.467, 5.979]
+    yaw: 0.785
+    habitat: perched 1.55 m up a lakeside tree trunk
+    attenuation: 0.94
+  - id: coqui_06
+    pos: [-21.0, -7.5, 4.259]
+    habitat: open southwest lakeshore meadow (~41 m from start, out of earshot at start)
+    attenuation: 1.0
