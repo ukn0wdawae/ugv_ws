@@ -24,7 +24,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import Imu, PointCloud2, PointField
+from sensor_msgs.msg import CameraInfo, Image, Imu, PointCloud2, PointField
 from std_msgs.msg import Float32
 from std_srvs.srv import Empty
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -35,6 +35,14 @@ from .elevation_map import MotionClock, RollingCostGrid, RollingElevationMap, an
     robot_tilt_deg, transform_xy_grid
 from .features import TraversabilityParams, clamp_footprint_cost, compute_traversability
 from .rocking import RockingParams, rocking_speed_limit
+from .semantic_fusion import (
+    RollingSemanticGrid,
+    SemanticFusionParams,
+    fuse_semantic_traversability,
+    scale_intrinsics,
+    semantic_speed_limit,
+    unpack_semantic_mask_8uc2,
+)
 
 
 class TraversabilityNode(Node):
@@ -134,6 +142,42 @@ class TraversabilityNode(Node):
         self.speed_limit = rp.min_speed
         self.command = None       # (receipt time, vx, wz) the path controller wants
 
+        # Optional semantic-geometric traversability fusion (disabled by default for analytical baseline)
+        self.semantic_enabled = bool(d('semantic_enabled', False).value)
+        self.semantic_mask_topic = str(d('semantic_mask_topic', '/semantic_traversability/mask').value)
+        self.camera_info_topic = str(d('camera_info_topic', '/camera/camera_info').value)
+        sp = SemanticFusionParams()
+        sp.camera_frame_is_optical = bool(d('semantic_camera_frame_is_optical', sp.camera_frame_is_optical).value)
+        sp.max_age = float(d('semantic_max_age', sp.max_age).value)
+        sp.min_range = float(d('semantic_min_range', sp.min_range).value)
+        sp.max_range = float(d('semantic_max_range', sp.max_range).value)
+        sp.z_buffer_tol = float(d('semantic_z_buffer_tol', sp.z_buffer_tol).value)
+        sp.water_min_conf = float(d('semantic_water_min_conf', sp.water_min_conf).value)
+        sp.compliant_min_conf = float(d('semantic_compliant_min_conf', sp.compliant_min_conf).value)
+        sp.max_compliant_height_m = float(d('semantic_max_compliant_height_m', sp.max_compliant_height_m).value)
+        sp.compliant_veg_cost = int(d('semantic_compliant_veg_cost', sp.compliant_veg_cost).value)
+        sp.compliant_veg_max_speed = float(d('semantic_compliant_veg_max_speed', sp.compliant_veg_max_speed).value)
+        sp.high_resistance_min_conf = float(d('semantic_high_resistance_min_conf', sp.high_resistance_min_conf).value)
+        sp.high_resistance_cost = int(d('semantic_high_resistance_cost', sp.high_resistance_cost).value)
+        sp.smooth_trail_min_conf = float(d('semantic_smooth_trail_min_conf', sp.smooth_trail_min_conf).value)
+        sp.traversable_ground_min_conf = float(
+            d('semantic_traversable_ground_min_conf', sp.traversable_ground_min_conf).value)
+        sp.rigid_obstacle_min_conf = float(d('semantic_rigid_obstacle_min_conf', sp.rigid_obstacle_min_conf).value)
+        self.sem_params = sp
+        self.sem_map = (
+            RollingSemanticGrid(
+                length=self.map.length,
+                resolution=p.resolution,
+                max_age=sp.max_age,
+                recenter_dist=self.map.recenter_dist,
+            )
+            if self.semantic_enabled else None
+        )
+        self.camera_intrinsics = None
+        self.camera_info_size = None
+        self.camera_info_frame = ''
+        self.pending_masks = []
+
         self.tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
         # TF is received on its own node and thread. On this node's single thread it waits behind every map computation,
         # and once that takes most of the publish period the poses arrive too late: clouds were parked and dropped (143
@@ -150,7 +194,10 @@ class TraversabilityNode(Node):
         self.tf_z0 = None
         self.last_pose = None  # (stamp_msg, T_fixed_robot_compensated, T_fixed_robot_tf)
         self._t_start_wall = time.monotonic()
-        self.stats = {'clouds': 0, 'points': 0, 'proc_ms': 0.0, 'pub_ms': 0.0, 'pubs': 0, 'tf_drop': 0}
+        self.stats = {
+            'clouds': 0, 'points': 0, 'proc_ms': 0.0, 'pub_ms': 0.0, 'pubs': 0, 'tf_drop': 0,
+            'sem_masks': 0, 'sem_ms': 0.0, 'sem_drop': 0,
+        }
         self.create_timer(0.02, self.retry_pending)
         self.frames_seen = {}
 
@@ -182,6 +229,15 @@ class TraversabilityNode(Node):
         self.pub_elev = self.create_publisher(PointCloud2, '~/elevation_cloud', 2)
         self.pub_obst = self.create_publisher(PointCloud2, '~/obstacles', 2)
         self.pub_ground = self.create_publisher(PointCloud2, '~/ground', 2)
+        self.pub_sem_cloud = None
+        if self.semantic_enabled:
+            self.pub_sem_cloud = self.create_publisher(PointCloud2, '~/semantic_cloud', 2)
+            self.create_subscription(CameraInfo, self.camera_info_topic, self.on_camera_info, qos_profile_sensor_data)
+            self.create_subscription(Image, self.semantic_mask_topic, self.on_semantic_mask, qos_profile_sensor_data)
+            self.get_logger().info(
+                f'semantic fusion enabled: mask={self.semantic_mask_topic}, '
+                f'camera_info={self.camera_info_topic}, optical={sp.camera_frame_is_optical}'
+            )
         if rp.max_rate_dps > 0.0:
             self.pub_speed = self.create_publisher(Float32, '~/drive_speed_limit', 1)
             self.create_subscription(Twist, d('path_command_topic', 'cmd_vel_path').value, self.on_command, 1)
@@ -227,10 +283,69 @@ class TraversabilityNode(Node):
                 return (r0 + u * (r1 - r0), p0 + u * (p1 - p0))
         return self.imu_rp
 
+    def on_camera_info(self, msg):
+        k = msg.k
+        if len(k) >= 9 and k[0] > 0.0 and k[4] > 0.0:
+            self.camera_intrinsics = (float(k[0]), float(k[4]), float(k[2]), float(k[5]))
+            self.camera_info_size = (int(msg.width), int(msg.height))
+            if msg.header.frame_id:
+                self.camera_info_frame = str(msg.header.frame_id)
+
+    def on_semantic_mask(self, msg, retry=False):
+        if self.sem_map is None or self.camera_intrinsics is None or self.map.origin is None:
+            return
+        if self.exact_pose and not retry:
+            if self.robot_pose(Time.from_msg(msg.header.stamp), exact=True) is None:
+                self.pending_masks.append((time.monotonic(), msg))
+                if len(self.pending_masks) > 8:
+                    self.pending_masks.pop(0)
+                    self.stats['sem_drop'] += 1
+                return
+        t0 = time.perf_counter()
+        frame = msg.header.frame_id or self.camera_info_frame or '3d_camera_link'
+        if frame not in self.static_cache:
+            tf_rs = self.lookup(self.robot_frame, frame, Time())
+            if tf_rs is None:
+                return
+            self.static_cache[frame] = transform_to_matrix(tf_rs.transform)
+        T_rs = self.static_cache[frame]
+        msg_time = Time.from_msg(msg.header.stamp)
+        pose = self.robot_pose(msg_time, exact=self.exact_pose, update_z=False)
+        if pose is None:
+            return
+        T_fr, _, _ = pose
+        try:
+            class_mask, conf_mask = unpack_semantic_mask_8uc2(msg.data, msg.height, msg.width, msg.step)
+        except Exception as exc:
+            self.get_logger().warn(f'invalid semantic mask: {exc}', throttle_duration_sec=5.0)
+            return
+
+        T_cam_fixed = np.linalg.inv(T_fr @ T_rs)
+        intr = scale_intrinsics(self.camera_intrinsics, self.camera_info_size, (int(msg.width), int(msg.height)))
+        self.sem_map.sync_to_origin(self.map.origin)
+        normal = T_fr[:3, 2] if self.footprint_follow_slope else None
+        zr = float(T_fr[2, 3])
+        z_map = self.map.ground_height_at(T_fr[0, 3], T_fr[1, 3], normal=normal)
+        z_gnd = z_map if (z_map is not None and abs(z_map - zr) < 0.25) else zr
+        self.sem_map.update_from_mask(
+            self.map.h,
+            T_cam_fixed,
+            intr,
+            class_mask,
+            conf_mask,
+            self.motion_clock.time,
+            params=self.sem_params,
+            z_ground=z_gnd,
+            ground_normal=normal,
+            robot_xy=(float(T_fr[0, 3]), float(T_fr[1, 3])),
+        )
+        self.stats['sem_masks'] += 1
+        self.stats['sem_ms'] += (time.perf_counter() - t0) * 1e3
+
     def on_command(self, msg):
         self.command = (time.monotonic(), msg.linear.x, msg.angular.z)
 
-    def update_speed_limit(self, T_fr):
+    def update_speed_limit(self, T_fr, layers=None):
         """Publish how fast the rover may drive what the controller commands now. Lowered at once, raised gradually. While
         nothing is commanded it stays at the minimum: the next path may start right at an edge, and the controller reaches
         full speed before the first look at the ground there."""
@@ -239,8 +354,25 @@ class TraversabilityNode(Node):
         if self.command is not None and time.monotonic() - self.command[0] < 0.5:
             tf = self._lookup_quiet(self.fixed_frame, self.robot_frame, Time())
             T = transform_to_matrix(tf.transform) if tf is not None else T_fr
+            pose_xyyaw = (T[0, 3], T[1, 3], rot_to_rpy(T[:3, :3])[2])
             limit = rocking_speed_limit(self.map.h, self.map.origin, self.map.res,
-                                        (T[0, 3], T[1, 3], rot_to_rpy(T[:3, :3])[2]), *self.command[1:], rp)
+                                        pose_xyyaw, *self.command[1:], rp)
+            if self.semantic_enabled and layers is not None and 'compliant_veg_mask' in layers:
+                sem_lim = semantic_speed_limit(
+                    layers['compliant_veg_mask'],
+                    layers['sem_class'],
+                    layers['sem_conf'],
+                    self.map.origin,
+                    self.map.res,
+                    pose_xyyaw,
+                    *self.command[1:],
+                    lookahead=rp.lookahead,
+                    max_speed=rp.max_speed,
+                    compliant_veg_max_speed=self.sem_params.compliant_veg_max_speed,
+                    high_resistance_min_conf=self.sem_params.high_resistance_min_conf,
+                    track=rp.track,
+                )
+                limit = min(limit, sem_lim)
         self.speed_limit = min(limit, self.speed_limit + 0.5 / self.publish_rate)
         self.pub_speed.publish(Float32(data=float(self.speed_limit)))
 
@@ -285,6 +417,8 @@ class TraversabilityNode(Node):
             return self.global_frame, T_gm
         T_delta = np.linalg.inv(T_gm) @ self._T_gm_ref
         mode, dx, dy = self.map.apply_frame_delta(T_delta)
+        if mode in ('warped', 'translated') and self.sem_map is not None and self.sem_map.origin is not None:
+            self.sem_map.apply_frame_delta(T_delta)
         if mode == 'warped':
             self._T_gm_ref = T_gm.copy()
         elif mode == 'translated':
@@ -313,12 +447,18 @@ class TraversabilityNode(Node):
     def _on_clear_local(self, _req, resp):
         self.map.reset()
         self.pending.clear()
+        if self.sem_map is not None:
+            self.sem_map.reset()
+            self.pending_masks.clear()
         self._T_gm_ref = None
         return resp
 
     def _on_clear_global(self, _req, resp):
         self.map.reset()
         self.pending.clear()
+        if self.sem_map is not None:
+            self.sem_map.reset()
+            self.pending_masks.clear()
         self._T_gm_ref = None
         self.global_map.clear_lethals(keep_below=65)
         g_frame = self._global_active_frame or self.global_frame or self.fixed_frame
@@ -368,17 +508,26 @@ class TraversabilityNode(Node):
         return T, T_tf, tfm
 
     def retry_pending(self):
-        if not self.pending:
-            return
-        keep = []
-        for t_recv, msg, stride, max_range in self.pending:
-            if self.robot_pose(Time.from_msg(msg.header.stamp), exact=True) is not None:
-                self.on_cloud(msg, stride, max_range, retry=True)
-            elif time.monotonic() - t_recv > self.pose_wait_s:
-                self.stats['tf_drop'] += 1
-            else:
-                keep.append((t_recv, msg, stride, max_range))
-        self.pending = keep
+        if self.pending:
+            keep = []
+            for t_recv, msg, stride, max_range in self.pending:
+                if self.robot_pose(Time.from_msg(msg.header.stamp), exact=True) is not None:
+                    self.on_cloud(msg, stride, max_range, retry=True)
+                elif time.monotonic() - t_recv > self.pose_wait_s:
+                    self.stats['tf_drop'] += 1
+                else:
+                    keep.append((t_recv, msg, stride, max_range))
+            self.pending = keep
+        if self.pending_masks:
+            keep_m = []
+            for t_recv, msg in self.pending_masks:
+                if self.robot_pose(Time.from_msg(msg.header.stamp), exact=True) is not None:
+                    self.on_semantic_mask(msg, retry=True)
+                elif time.monotonic() - t_recv > self.pose_wait_s:
+                    self.stats['sem_drop'] += 1
+                else:
+                    keep_m.append((t_recv, msg))
+            self.pending_masks = keep_m
 
     def on_cloud(self, msg, stride, max_range=None, retry=False):
         """A cloud is only ever placed with the robot pose AT ITS TIMESTAMP. When that pose is not in
@@ -422,6 +571,8 @@ class TraversabilityNode(Node):
 
         self._sync_odom_slip(msg_time)
         self.map.move_to(T_fr[0, 3], T_fr[1, 3])
+        if self.sem_map is not None:
+            self.sem_map.sync_to_origin(self.map.origin)
         # Anchor height BEFORE inserting incoming points so rapid 3D EKF odom.z wheelspin climb on a
         # slope never stamps incoming scans centimetres above existing map ground as fake lethal steps.
         # What is published is shifted back to T_tf[2, 3] (see height_shift) so RViz & Nav2 fit the TF.
@@ -463,11 +614,18 @@ class TraversabilityNode(Node):
         stamp_tf, T_fr, T_tf = self.last_pose
         stamp = stamp_tf
         g_frame, T_gm = self._sync_odom_slip(Time.from_msg(stamp))
-        if self.rocking.max_rate_dps > 0.0:
-            self.update_speed_limit(T_fr)
         X, Y = self.map.cell_centers()
         layers = compute_traversability(
             self.map.h, self.params, sensor_xy=(T_fr[0, 3], T_fr[1, 3]), X=X, Y=Y)
+        sem_class = None
+        if self.sem_map is not None:
+            self.sem_map.expire(self.motion_clock.time, max_age=self.sem_params.max_age)
+            self.sem_map.sync_to_origin(self.map.origin)
+            sem_class, sem_conf = self.sem_map.argmax_and_conf()
+            layers = fuse_semantic_traversability(
+                layers, self.map.h, sem_class, sem_conf, self.params, self.sem_params)
+        if self.rocking.max_rate_dps > 0.0:
+            self.update_speed_limit(T_fr, layers=layers)
         cost = layers['cost']
         obst_cost = layers['obstacle_cost']
         terr_cost = layers['terrain_cost']
@@ -479,9 +637,14 @@ class TraversabilityNode(Node):
             terr_cost = clamp_footprint_cost(terr_cost, X, Y, T_fr[0, 3], T_fr[1, 3],
                                              self.footprint_clear_radius, self.footprint_max_cost)
 
+        semantic_lethal = layers.get('semantic_lethal', np.zeros(cost.shape, dtype=bool))
         lethal_slope_mask = (
             (cost >= self.obstacle_cost)
-            & ((np.nan_to_num(layers['slope_deg']) >= self.params.slope_critical_deg) | layers['dropoff_lethal'])
+            & (
+                (np.nan_to_num(layers['slope_deg']) >= self.params.slope_critical_deg)
+                | layers['dropoff_lethal']
+                | semantic_lethal
+            )
         )
         Xg, Yg, rx_g, ry_g = X, Y, float(T_fr[0, 3]), float(T_fr[1, 3])
         if T_gm is not None:
@@ -490,13 +653,23 @@ class TraversabilityNode(Node):
             self.global_map.reset()
         self._global_active_frame = g_frame
         self.global_map.move_to(rx_g, ry_g)
-        # Driven-road provenance: only mark ground under the wheels when safely grounded (not tipping/capsized)
-        # on known terrain so noisy far-range slope scans cannot red-box an already-driven road (H7/H8/H10/H11).
+        # Driven-road provenance: only mark ground under the wheels when safely grounded (not tipping/capsized,
+        # and not confirmed water_hazard) on known terrain so noisy far-range slope scans cannot red-box an
+        # already-driven road (H7/H8/H10/H11).
+        standing_in_water = False
+        if self.sem_map is not None and semantic_lethal.any():
+            rx_i, ry_i = self.map.world_to_index(float(T_fr[0, 3]), float(T_fr[1, 3]))
+            if 0 <= int(rx_i) < self.map.n and 0 <= int(ry_i) < self.map.n:
+                standing_in_water = bool(semantic_lethal[int(ry_i), int(rx_i)])
         tilt_deg = robot_tilt_deg(T_fr if self.odom_is_3d else None, self.imu_rp)
         near_known = (((X - float(T_fr[0, 3])) ** 2 + (Y - float(T_fr[1, 3])) ** 2) <= 0.50 ** 2) & (cost >= 0)
-        if tilt_deg is not None and tilt_deg < (self.params.slope_critical_deg - 1.0) and int(near_known.sum()) >= 4:
+        if (not standing_in_water) and tilt_deg is not None and tilt_deg < (self.params.slope_critical_deg - 1.0) and int(near_known.sum()) >= 4:
             self.global_map.mark_driven(rx_g, ry_g, radius=self.driven_mark_radius)
-        self.global_map.update_from_local(Xg, Yg, terr_cost, lethal_mask=lethal_slope_mask)
+        self.global_map.update_from_local(
+            Xg, Yg, terr_cost,
+            lethal_mask=lethal_slope_mask,
+            hard_lethal_mask=(semantic_lethal if self.sem_map is not None else None),
+        )
 
         def _pack_i8(arr):
             buf = array.array('b')
@@ -538,14 +711,22 @@ class TraversabilityNode(Node):
 
         known = cost >= 0
         H = self.map.h - height_shift(T_fr, T_tf, self.use_imu_attitude and not self.odom_is_3d)
+        # Finite fallback z (robot ground plane) for NaN-elevation semantic raycast cells (e.g. flat water/mud)
+        H_pub = np.where(np.isfinite(H), H, float(T_tf[2, 3]))
         if self.pub_elev.get_subscription_count():
-            pts = np.stack([X[known], Y[known], H[known]], axis=1)
+            pts = np.stack([X[known], Y[known], H_pub[known]], axis=1)
             self.pub_elev.publish(self.make_cloud(pts, self.fixed_frame, stamp, cost[known].astype(np.float32)))
+        if self.pub_sem_cloud is not None and sem_class is not None and self.pub_sem_cloud.get_subscription_count():
+            sem_vis = sem_class >= 1
+            if sem_vis.any():
+                pts_s = np.stack([X[sem_vis], Y[sem_vis], H_pub[sem_vis]], axis=1)
+                self.pub_sem_cloud.publish(
+                    self.make_cloud(pts_s, self.fixed_frame, stamp, sem_class[sem_vis].astype(np.float32)))
 
         # Nav2 clouds in robot frame (sensor origin = robot -> correct raytracing)
         T_inv = np.linalg.inv(T_tf)
         lethal = cost >= self.obstacle_cost
-        pts = np.stack([X[lethal], Y[lethal], H[lethal]], axis=1)
+        pts = np.stack([X[lethal], Y[lethal], H_pub[lethal]], axis=1)
         self.pub_obst.publish(self.make_cloud(apply(T_inv, pts), self.robot_frame, stamp))
         free = known & ~lethal
         # Preserve 100% of sparse outer (> 1.8 m) 3D lidar ground-ring cells so 1-cell-thin odd-row/col
@@ -554,7 +735,7 @@ class TraversabilityNode(Node):
         near_sub = np.zeros_like(free)
         near_sub[::self.ground_stride, ::self.ground_stride] = True
         free = far_free | (free & near_sub)
-        pts = np.stack([X[free], Y[free], H[free]], axis=1)
+        pts = np.stack([X[free], Y[free], H_pub[free]], axis=1)
         self.pub_ground.publish(self.make_cloud(apply(T_inv, pts), self.robot_frame, stamp))
         self.stats['pub_ms'] += (time.perf_counter() - t0) * 1e3
         self.stats['pubs'] += 1
@@ -585,11 +766,15 @@ class TraversabilityNode(Node):
             return
         known = np.isfinite(self.map.h).mean() * 100
         z_drift = self.z_fix if self.odom_is_3d else self.z_est
+        sem_note = ''
+        if self.semantic_enabled:
+            sem_avg = s['sem_ms'] / max(s['sem_masks'], 1)
+            sem_note = f", sem_masks {s['sem_masks']} ({sem_avg:.1f} ms, drop {s['sem_drop']})"
         self.get_logger().info(
             f"clouds {s['clouds']} ({s['points'] / s['clouds']:.0f} pts avg, {s['proc_ms'] / s['clouds']:.1f} ms), "
             f"maps {s['pubs']} ({s['pub_ms'] / max(s['pubs'], 1):.1f} ms), known {known:.0f} %, "
             f"z_est {z_drift:+.2f} m, per frame {self.frames_seen}, "
-            f"clouds dropped (no pose at their stamp) {s['tf_drop']}")
+            f"clouds dropped (no pose at their stamp) {s['tf_drop']}{sem_note}")
         self.frames_seen = {}
         for k in s:
             s[k] = 0 if isinstance(s[k], int) else 0.0

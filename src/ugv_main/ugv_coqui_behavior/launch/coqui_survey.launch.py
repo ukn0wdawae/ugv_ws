@@ -284,7 +284,16 @@ def setup(context):
     trav_share = get_package_share_directory('ugv_traversability')
     trav_base = lc('traversability_params').strip() or os.path.join(trav_share, 'config', 'traversability.yaml')
     trav_yaml, _ = merged_file(trav_base, profile.get('traversability', {}), 'trav', use_sim_time_bool)
-    trav_args = {'use_sim_time': use_sim_time_str, 'rviz': 'false', 'traversability_params': trav_yaml}
+    trav_args = {
+        'use_sim_time': use_sim_time_str,
+        'rviz': 'false',
+        'traversability_params': trav_yaml,
+        'semantic_enabled': lc('semantic_enabled'),
+        'semantic_backend': lc('semantic_backend'),
+        'semantic_model': lc('semantic_model'),
+        'semantic_python': lc('semantic_python'),
+        'semantic_max_fps': lc('semantic_max_fps'),
+    }
     acts.append(IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(
             trav_share, 'launch', 'traversability.launch.py')),
@@ -330,6 +339,17 @@ def generate_launch_description():
                               description='optional override Nav2 behavior tree XML'),
         DeclareLaunchArgument('traversability_params', default_value='',
                               description='optional override traversability YAML'),
+        DeclareLaunchArgument('semantic_enabled', default_value='false',
+                              description='enable visual semantic-geometric traversability fusion'),
+        DeclareLaunchArgument('semantic_backend', default_value='tensorrt_fp16',
+                              description='semantic segmentation backend (tensorrt_fp16|tensorrt_int8|onnx_gpu|onnx_cpu|mock)'),
+        DeclareLaunchArgument('semantic_model',
+                              default_value='/root/ugv_ws/offroad_traversability_ml/engines/segformer_b0_gazebo_4world_fp16.engine',
+                              description='path to TensorRT .engine or ONNX .onnx semantic segmentation model'),
+        DeclareLaunchArgument('semantic_python', default_value='/root/ugv_ws/.venv_ml/bin/python',
+                              description='Python interpreter for the semantic inference node'),
+        DeclareLaunchArgument('semantic_max_fps', default_value='6.0',
+                              description='maximum semantic inference rate'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('run_id', default_value=''),
         DeclareLaunchArgument('resume_survey', default_value='',

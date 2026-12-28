@@ -87,6 +87,14 @@ def main():
     # 1b) default localization = lidar: 3D EKF + wheel relay + scan matching, no static map->odom, no RTAB-Map, no GPS
     nodes_lidar = _collect_nodes(mod.generate_launch_description(), {'profile': 'forest', 'rviz': 'false'})
     execs_lidar = [n.node_executable for n in nodes_lidar]
+    assert 'semantic_segmentation_node' not in execs_lidar
+    for profile in ('forest', 'hill', 'park', 'lake'):
+        semantic_nodes = _collect_nodes(mod.generate_launch_description(), {
+            'profile': profile, 'semantic_enabled': 'true', 'semantic_backend': 'mock',
+        })
+        executables = [n.node_executable for n in semantic_nodes]
+        assert executables.count('semantic_segmentation_node') == 1, (profile, executables)
+        assert executables.count('traversability_node') == 1, (profile, executables)
     for need in ('ekf_node', 'wheel_odom_relay', 'imu_filter_madgwick_node', 'lidar_localizer'):
         assert execs_lidar.count(need) == 1, f'{need} must run exactly once in lidar mode: {execs_lidar}'
     assert 'rtabmap' not in execs_lidar and 'static_transform_publisher' not in execs_lidar

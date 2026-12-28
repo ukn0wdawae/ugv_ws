@@ -12,7 +12,7 @@ terrain_traversability:
     # for the near field.  Strides subsample each cloud (depth: every 4th
     # pixel in u and v -> ~19k points).
     cloud_topics: ["/scan_cloud", "/camera/points"]
-    cloud_strides: [1, 2]
+    cloud_strides: [1, 4]
     # 'reliable' for depth clouds (best-effort drops them when fragmented)
     cloud_qos: ["best_effort", "reliable"]
     # Per-topic max range (0 = max_range).  The camera only fills the lidar's near-field gap:
@@ -89,3 +89,23 @@ terrain_traversability:
     global_lethal_confirm_hits: 4   # updates with lethal slope/drop-off before promoting global cell to 100
     obstacle_cost_threshold: 100    # cells >= this go to ~/obstacles (Nav2 marking)
     ground_cloud_stride: 2          # subsample ~/ground (Nav2 clearing)
+
+    # Optional visual semantic-geometric fusion (disabled by default for analytical baseline)
+    semantic_enabled: false
+    semantic_mask_topic: /semantic_traversability/mask
+    camera_info_topic: /camera/camera_info
+    semantic_camera_frame_is_optical: true   # ugv_pro_audio URDF 3d_camera_link has rpy=(-1.5708, 0, -1.5708)
+    semantic_max_age: 30.0
+    semantic_min_range: 0.25
+    semantic_max_range: 5.5
+    semantic_z_buffer_tol: 0.25
+    semantic_water_min_conf: 0.55
+    semantic_compliant_min_conf: 0.55
+    semantic_max_compliant_height_m: 0.40
+    semantic_compliant_veg_cost: 38
+    semantic_compliant_veg_max_speed: 0.30
+    semantic_high_resistance_min_conf: 0.50
+    semantic_high_resistance_cost: 74
+    semantic_smooth_trail_min_conf: 0.55
+    semantic_traversable_ground_min_conf: 0.50
+    semantic_rigid_obstacle_min_conf: 0.65

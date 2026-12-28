@@ -418,8 +418,13 @@ class RollingCostGrid:
         self.driven_ok = out_drv
         self.origin = self.origin + d * self.res
 
-    def update_from_local(self, X, Y, local_cost, lethal_mask=None):
-        """Fuse known cells of a local cost grid into the coarse persistent cost grid."""
+    def update_from_local(self, X, Y, local_cost, lethal_mask=None, hard_lethal_mask=None):
+        """Fuse known cells of a local cost grid into the coarse persistent cost grid.
+
+        When ``hard_lethal_mask`` is provided (e.g. confirmed semantic ``water_hazard``),
+        those cells bypass ``driven_ok`` protection so water can still graduate to permanent
+        global ``100`` lethal, while safely driven dry roads keep ``driven_ok`` protection.
+        """
         if self.origin is None:
             return 0
         known = local_cost >= 0
@@ -429,6 +434,7 @@ class RollingCostGrid:
         ys = Y[known]
         vals = np.clip(local_cost[known].astype(np.float32), 0.0, float(self.max_cost))
         l_vals = lethal_mask[known].astype(np.float32) if lethal_mask is not None else None
+        hl_vals = hard_lethal_mask[known].astype(np.float32) if hard_lethal_mask is not None else None
         ix = np.floor((xs - self.origin[0]) / self.res).astype(np.int64)
         iy = np.floor((ys - self.origin[1]) / self.res).astype(np.int64)
         ok = (ix >= 0) & (iy >= 0) & (ix < self.n) & (iy < self.n)
@@ -442,7 +448,14 @@ class RollingCostGrid:
         mean_v = sums / np.maximum(cnts, 1)
         dv = self.data.ravel()
         hv = self.lethal_hits.ravel()
-        drv_u = self.driven_ok.ravel()[uniq]
+        drv_v = self.driven_ok.ravel()
+        drv_u = drv_v[uniq]
+        hard_lethal_u = np.zeros(len(uniq), dtype=bool)
+        if hl_vals is not None:
+            hl_frac = np.bincount(inv, weights=hl_vals[ok]) / np.maximum(cnts, 1)
+            hard_lethal_u = hl_frac >= 0.5
+        effective_drv = drv_u & (~hard_lethal_u)
+
         cur = dv[uniq]
         # When previously graduated to 100, blend from max_cost once non-lethal ground is observed
         cur_base = np.minimum(cur.astype(np.float32), float(self.max_cost))
@@ -456,14 +469,19 @@ class RollingCostGrid:
             if l_vals is not None:
                 l_frac = np.bincount(inv, weights=l_vals[ok]) / np.maximum(cnts, 1)
                 hits_u = np.where(l_frac >= 0.5, np.minimum(hits_u + 1, 255), hits_u)
-            # Driven-road provenance: noisy slope scans cannot graduate physically driven ground to lethal 100
+            # Driven-road provenance protects dry roads from noisy slope scans, but NOT confirmed hard lethals (water)
             cap_hits = max(0, self.lethal_confirm_hits - 1)
-            hits_u = np.where(drv_u, np.minimum(hits_u, cap_hits), hits_u)
+            hits_u = np.where(effective_drv, np.minimum(hits_u, cap_hits), hits_u)
             hv[uniq] = hits_u.astype(np.uint8)
-            out_cost = np.where(hv[uniq] >= self.lethal_confirm_hits, np.int8(100), out_cost)
+            graduated = hv[uniq] >= self.lethal_confirm_hits
+            out_cost = np.where(graduated, np.int8(100), out_cost)
+            # Once confirmed hard-lethal (e.g. water), clear stale driven_ok provenance on those cells
+            revoke = hard_lethal_u & graduated
+            if revoke.any():
+                drv_v[uniq[revoke]] = False
 
         cap_cost = np.int8(min(self.max_cost, self.driven_max_cost))
-        out_cost = np.where(drv_u & (out_cost > cap_cost), cap_cost, out_cost)
+        out_cost = np.where(effective_drv & (out_cost > cap_cost), cap_cost, out_cost)
         dv[uniq] = out_cost
         return len(uniq)
 

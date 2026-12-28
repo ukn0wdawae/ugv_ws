@@ -13,6 +13,8 @@
   <maintainer email="user@example.com">ugv</maintainer>
   <license>Apache-2.0</license>
 
+  <build_depend>python3-numpy</build_depend>
+  <build_depend>python3-dev</build_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>nav_msgs</exec_depend>

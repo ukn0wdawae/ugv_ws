@@ -11,6 +11,16 @@ from dataclasses import dataclass
 
 import numpy as np
 
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    from . import _terrain_native
+except ImportError:  # Pure NumPy remains available before a colcon build.
+    _terrain_native = None
+
 
 @dataclass
 class TraversabilityParams:
@@ -58,10 +68,15 @@ class TraversabilityParams:
 def _box_sum(a, k):
     """Sum of ``a`` over a (2k+1)x(2k+1) window centred on every cell (zero padded)."""
     w = 2 * k + 1
-    c = np.zeros((a.shape[0] + w, a.shape[1] + w))
-    c[k + 1:k + 1 + a.shape[0], k + 1:k + 1 + a.shape[1]] = a
-    np.cumsum(c, axis=0, out=c)
-    np.cumsum(c, axis=1, out=c)
+    if cv2 is not None and a.dtype == np.float64:
+        # Match the NumPy vertical-then-horizontal summation order.
+        padded = cv2.copyMakeBorder(a.T, k, k, k, k, cv2.BORDER_CONSTANT, value=0)
+        c = cv2.integral(padded, sdepth=cv2.CV_64F).T
+    else:
+        c = np.zeros((a.shape[0] + w, a.shape[1] + w))
+        c[k + 1:k + 1 + a.shape[0], k + 1:k + 1 + a.shape[1]] = a
+        np.cumsum(c, axis=0, out=c)
+        np.cumsum(c, axis=1, out=c)
     return c[w:, w:] - c[:-w, w:] - c[w:, :-w] + c[:-w, :-w]
 
 
@@ -179,6 +194,8 @@ def robust_gradient(h, res, radius, decimate=2):
     from numpy.lib.stride_tricks import sliding_window_view as swv
     k = max(1, int(round(radius / res)))
     q = max(1, int(decimate))
+    if _terrain_native is not None and h.dtype == np.float64 and h.ndim == 2:
+        return _terrain_native.robust_gradient(h, res, k, q)
     ny, nx = h.shape
     gx = np.full(h.shape, np.nan)
     gy = np.full(h.shape, np.nan)
@@ -229,9 +246,15 @@ def step_heights(h, res, radius, gx, gy, trim=0, min_cells=0, min_spread=0.0):
     if min_cells > 0 or min_spread > 0.0:
         cnt_w, spread_w = window_support(h, res, radius)
         weak = (cnt_w < int(min_cells)) | (spread_w < float(min_spread))
+    trim = max(0, int(trim))
+    if (_terrain_native is not None and trim <= 1 and h.ndim == 2
+            and h.dtype == gx.dtype == gy.dtype == np.float64):
+        step = _terrain_native.step_heights(h, res, k, gx, gy, trim)
+        if weak is not None:
+            step[weak] = np.nan
+        return step
     gxx = np.nan_to_num(gx)
     gyy = np.nan_to_num(gy)
-    trim = max(0, int(trim))
     if trim <= 1:
         # Running two smallest / two largest corrected heights over the window, on the measured cells only: the same
         # result as sorting every window, without the sort (this runs on every published map).
@@ -573,24 +596,22 @@ def _bridge_collinear_rings(h, p: TraversabilityParams, a, b, ok, slope, step_ra
 
     seg_slope = np.maximum(np.maximum(slope_out[iy1, ix1], s2), np.degrees(np.arctan(np.abs(g_chord))))
     n_samples = max(4, int(np.ceil(max_gap / res)))
-    u = np.linspace(res, max_gap, n_samples)[None, :]
-    in_seg = u < (dr[:, None] - 0.5 * res)
-    if in_seg.any():
+    # Generate only samples on each chord. A dense map has many short
+    # chords, so expanding each one to max_gap wastes most of the cycle.
+    offsets = np.linspace(res, max_gap, n_samples)
+    counts = np.searchsorted(offsets, dr - 0.5 * res, side='left')
+    ends = np.cumsum(counts)
+    if ends.size and ends[-1]:
+        seg = np.repeat(np.arange(dr.size), counts)
+        u = offsets[np.arange(ends[-1]) - (ends - counts)[seg]]
         x0 = float(X[0, 0]) - 0.5 * res
         y0 = float(Y[0, 0]) - 0.5 * res
-        cx = np.floor((X[iy1, ix1][:, None] + urx[:, None] * u - x0) / res).astype(np.int32)
-        cy = np.floor((Y[iy1, ix1][:, None] + ury[:, None] * u - y0) / res).astype(np.int32)
-        valid_step = in_seg & (cx >= 0) & (cx < nx) & (cy >= 0) & (cy < ny)
-        if valid_step.any():
-            cy_v = cy[valid_step]
-            cx_v = cx[valid_step]
-            s_v = np.broadcast_to(seg_slope[:, None], cx.shape)[valid_step]
-            empty_safe = (~valid_h[cy_v, cx_v]) & (~unsafe_dil[cy_v, cx_v])
-            if empty_safe.any():
-                cy_e, cx_e, s_e = cy_v[empty_safe], cx_v[empty_safe], s_v[empty_safe]
-                buf = np.where(np.isfinite(bridged_slope), bridged_slope, -1.0)
-                np.maximum.at(buf, (cy_e, cx_e), s_e)
-                bridged_slope = np.where(buf >= 0.0, buf, np.nan)
+        cx = np.floor((X[iy1, ix1][seg] + urx[seg] * u - x0) / res).astype(np.int32)
+        cy = np.floor((Y[iy1, ix1][seg] + ury[seg] * u - y0) / res).astype(np.int32)
+        valid = (cx >= 0) & (cx < nx) & (cy >= 0) & (cy < ny)
+        cy, cx, seg = cy[valid], cx[valid], seg[valid]
+        empty = ~(valid_h[cy, cx] | unsafe_dil[cy, cx])
+        np.fmax.at(bridged_slope, (cy[empty], cx[empty]), seg_slope[seg[empty]])
 
     return ok_out, slope_out, bridged_slope
 
@@ -665,6 +686,7 @@ def compute_traversability(h, p: TraversabilityParams, sensor_xy=None, X=None, Y
 
     return {
         'slope_deg': slope, 'step': step, 'dropoff_lethal': dropoff_lethal,
+        'cliff_lethal': cliff_lethal, 'robust_slope_deg': np.degrees(np.arctan(np.hypot(gx, gy))),
         'cost': cost.astype(np.int8), 'obstacle_cost': obstacle_cost.astype(np.int8),
         'terrain_cost': terrain_cost.astype(np.int8), 'plane_ok': ok,
     }

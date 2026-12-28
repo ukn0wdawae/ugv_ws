@@ -30,3 +30,5 @@ offroad_traversability_ml/outputs/
 *.ckpt
 *.zip
 *.tar.gz
+# Optional colcon in-place extension
+/src/ugv_main/ugv_traversability/ugv_traversability/_terrain_native*.so
