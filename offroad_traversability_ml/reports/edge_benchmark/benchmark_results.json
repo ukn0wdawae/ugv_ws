@@ -1,0 +1,544 @@
+{
+  "title": "RUGD and RELLIS-3D test split",
+  "hardware_info": {
+    "GPU": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "Host": "x86_64 / Python 3.10.12",
+    "Input Size": "384\u00d7512"
+  },
+  "jetson_budget_model": {
+    "total_unified_mb": 4096.0,
+    "os_jetpack_mb": 1100.0,
+    "ros2_nav2_stack_mb": 900.0,
+    "safety_margin_mb": 512.0
+  },
+  "results": [
+    {
+      "backend": "pytorch_fp32",
+      "precision": "FP32",
+      "artifact_path": "checkpoints/segformer_b0_ce_baseline.pth",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.7541537688679663,
+        "overall_miou": 0.7541537688679663,
+        "terrain_miou": 0.7171463134314007,
+        "hazard_miou": 0.5774214216345557,
+        "high_resistance_iou": 0.7720097336639629,
+        "water_hazard_iou": 0.38283310960514855,
+        "rigid_obstacle_iou": 0.8595229297506991,
+        "pixel_accuracy": 0.9210582148997838,
+        "cost_mae": 7.626312294084085,
+        "argmax_agreement_vs_fp32_pct": 100.0,
+        "per_class_iou": {
+          "sky_void": 0.9391910460507943,
+          "smooth_trail": 0.7363039920004201,
+          "traversable_ground": 0.8350618021367725,
+          "compliant_vegetation": null,
+          "high_resistance": 0.7720097336639629,
+          "water_hazard": 0.38283310960514855,
+          "rigid_obstacle": 0.8595229297506991
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 8.66950200543215,
+        "std_ms": 0.6897090502495078,
+        "min_ms": 8.0281999980798,
+        "p50_ms": 8.470715496514458,
+        "p95_ms": 9.886938503768755,
+        "p99_ms": 12.54614972451236,
+        "max_ms": 12.862133997259662,
+        "fps": 115.34687913716594,
+        "p95_fps": 101.14354404235596,
+        "e2e_mean_ms": 31.175752265941508,
+        "e2e_fps": 32.07621075089397
+      },
+      "memory": {
+        "artifact_size_mb": 14.251263618469238,
+        "peak_vram_delta_mb": 229.625,
+        "engine_device_memory_mb": 0.0,
+        "process_rss_mb": 2233.60546875,
+        "process_hwm_mb": 2235.8359375
+      },
+      "jetson_budget": {
+        "backend": "pytorch_fp32",
+        "framework_overhead_mb": 1450.0,
+        "model_and_workspace_mb": 229.6,
+        "perception_total_mb": 1679.6,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 3679.6,
+        "remaining_mb": 416.4,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "TIGHT"
+      },
+      "model_name": "segformer_b0_ce_baseline"
+    },
+    {
+      "backend": "onnx_gpu",
+      "precision": "FP32",
+      "artifact_path": "engines/segformer_b0_ce_baseline.onnx",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.7541981060129698,
+        "overall_miou": 0.7541981060129698,
+        "terrain_miou": 0.7171993983313695,
+        "hazard_miou": 0.5775367363595286,
+        "high_resistance_iou": 0.7720677669680726,
+        "water_hazard_iou": 0.38300570575098475,
+        "rigid_obstacle_iou": 0.8595305560845611,
+        "pixel_accuracy": 0.9210667990294482,
+        "cost_mae": 7.625609554889721,
+        "argmax_agreement_vs_fp32_pct": 99.9964854431718,
+        "per_class_iou": {
+          "sky_void": 0.9391916444209709,
+          "smooth_trail": 0.7363105873325788,
+          "traversable_ground": 0.8350823755206505,
+          "compliant_vegetation": null,
+          "high_resistance": 0.7720677669680726,
+          "water_hazard": 0.38300570575098475,
+          "rigid_obstacle": 0.8595305560845611
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 6.9609367554221535,
+        "std_ms": 0.29329722750692855,
+        "min_ms": 6.729569009621628,
+        "p50_ms": 6.86582949856529,
+        "p95_ms": 7.3863192039425485,
+        "p99_ms": 8.518602589174405,
+        "max_ms": 9.069256004295312,
+        "fps": 143.65882569196737,
+        "p95_fps": 135.38542979109764,
+        "e2e_mean_ms": 33.413137800622884,
+        "e2e_fps": 29.928347525067164
+      },
+      "memory": {
+        "artifact_size_mb": 14.329500198364258,
+        "peak_vram_delta_mb": 291.625,
+        "engine_device_memory_mb": 0.0,
+        "process_rss_mb": 2370.33203125,
+        "process_hwm_mb": 2419.875
+      },
+      "jetson_budget": {
+        "backend": "onnx_gpu",
+        "framework_overhead_mb": 480.0,
+        "model_and_workspace_mb": 291.6,
+        "perception_total_mb": 771.6,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 2771.6,
+        "remaining_mb": 1324.4,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "PASS"
+      },
+      "model_name": "segformer_b0_ce_baseline"
+    },
+    {
+      "backend": "tensorrt_fp16",
+      "precision": "FP16",
+      "artifact_path": "engines/segformer_b0_ce_baseline_fp16.engine",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.754092880476512,
+        "overall_miou": 0.754092880476512,
+        "terrain_miou": 0.7170728393535969,
+        "hazard_miou": 0.5772306286456723,
+        "high_resistance_iou": 0.7719674880842813,
+        "water_hazard_iou": 0.38249376920706335,
+        "rigid_obstacle_iou": 0.8595259703120333,
+        "pixel_accuracy": 0.9210523987947944,
+        "cost_mae": 7.626266838256697,
+        "argmax_agreement_vs_fp32_pct": 99.98309057997385,
+        "per_class_iou": {
+          "sky_void": 0.939193086091088,
+          "smooth_trail": 0.7363377823378472,
+          "traversable_ground": 0.8350391868267589,
+          "compliant_vegetation": null,
+          "high_resistance": 0.7719674880842813,
+          "water_hazard": 0.38249376920706335,
+          "rigid_obstacle": 0.8595259703120333
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 3.6881501993048005,
+        "std_ms": 0.15190673557505005,
+        "min_ms": 3.520425991155207,
+        "p50_ms": 3.635978493548464,
+        "p95_ms": 3.9477471553254873,
+        "p99_ms": 4.240431710495612,
+        "max_ms": 4.466847007279284,
+        "fps": 271.1386320948901,
+        "p95_fps": 253.3090293412044,
+        "e2e_mean_ms": 35.27559423285614,
+        "e2e_fps": 28.348211327042286
+      },
+      "memory": {
+        "artifact_size_mb": 9.878704071044922,
+        "peak_vram_delta_mb": 121.25,
+        "engine_device_memory_mb": 49.96875,
+        "process_rss_mb": 2786.10546875,
+        "process_hwm_mb": 2832.53515625
+      },
+      "jetson_budget": {
+        "backend": "tensorrt_fp16",
+        "framework_overhead_mb": 210.0,
+        "model_and_workspace_mb": 121.2,
+        "perception_total_mb": 331.2,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 2331.2,
+        "remaining_mb": 1764.8,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "PASS"
+      },
+      "model_name": "segformer_b0_ce_baseline"
+    },
+    {
+      "backend": "tensorrt_int8",
+      "precision": "INT8",
+      "artifact_path": "engines/segformer_b0_ce_baseline_int8.engine",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.7522465750723569,
+        "overall_miou": 0.7522465750723569,
+        "terrain_miou": 0.7148750294888699,
+        "hazard_miou": 0.5732027013835383,
+        "high_resistance_iou": 0.7697801255268877,
+        "water_hazard_iou": 0.376625277240189,
+        "rigid_obstacle_iou": 0.8587825656416408,
+        "pixel_accuracy": 0.9205436904562108,
+        "cost_mae": 7.6658794371317285,
+        "argmax_agreement_vs_fp32_pct": 99.71762810276755,
+        "per_class_iou": {
+          "sky_void": 0.9391043029897913,
+          "smooth_trail": 0.7351848033471705,
+          "traversable_ground": 0.8340023756884625,
+          "compliant_vegetation": null,
+          "high_resistance": 0.7697801255268877,
+          "water_hazard": 0.376625277240189,
+          "rigid_obstacle": 0.8587825656416408
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 4.088875099478173,
+        "std_ms": 0.1818460529505818,
+        "min_ms": 3.7326739984564483,
+        "p50_ms": 4.082683997694403,
+        "p95_ms": 4.421198650379665,
+        "p99_ms": 4.721353248605736,
+        "max_ms": 4.971032001776621,
+        "fps": 244.56604216832673,
+        "p95_fps": 226.18300580412196,
+        "e2e_mean_ms": 31.6587824660625,
+        "e2e_fps": 31.586811687151183
+      },
+      "memory": {
+        "artifact_size_mb": 9.62192153930664,
+        "peak_vram_delta_mb": 90.0,
+        "engine_device_memory_mb": 29.34375,
+        "process_rss_mb": 2813.1640625,
+        "process_hwm_mb": 2840.8984375
+      },
+      "jetson_budget": {
+        "backend": "tensorrt_int8",
+        "framework_overhead_mb": 210.0,
+        "model_and_workspace_mb": 90.0,
+        "perception_total_mb": 300.0,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 2300.0,
+        "remaining_mb": 1796.0,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "PASS"
+      },
+      "model_name": "segformer_b0_ce_baseline"
+    },
+    {
+      "backend": "pytorch_fp32",
+      "precision": "FP32",
+      "artifact_path": "checkpoints/ddrnet23_slim_focal_dice_kd.pth",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.639127434709239,
+        "overall_miou": 0.639127434709239,
+        "terrain_miou": 0.5817690518616223,
+        "hazard_miou": 0.36803765826192153,
+        "high_resistance_iou": 0.7059451586423658,
+        "water_hazard_iou": 0.03013015788147723,
+        "rigid_obstacle_iou": 0.844188948628574,
+        "pixel_accuracy": 0.9059469147350862,
+        "cost_mae": 10.040599777850312,
+        "argmax_agreement_vs_fp32_pct": 100.0,
+        "per_class_iou": {
+          "sky_void": 0.9259193489473232,
+          "smooth_trail": 0.5091976756571145,
+          "traversable_ground": 0.8193833184985798,
+          "compliant_vegetation": null,
+          "high_resistance": 0.7059451586423658,
+          "water_hazard": 0.03013015788147723,
+          "rigid_obstacle": 0.844188948628574
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 6.9480735496472334,
+        "std_ms": 0.6619006789628148,
+        "min_ms": 6.152260000817478,
+        "p50_ms": 6.767458005924709,
+        "p95_ms": 7.93290169458487,
+        "p99_ms": 9.951898390136188,
+        "max_ms": 10.75229499838315,
+        "fps": 143.9247861805913,
+        "p95_fps": 126.05727872344826,
+        "e2e_mean_ms": 21.02119836442095,
+        "e2e_fps": 47.571027239461856
+      },
+      "memory": {
+        "artifact_size_mb": 22.05713939666748,
+        "peak_vram_delta_mb": 82.9375,
+        "engine_device_memory_mb": 0.0,
+        "process_rss_mb": 2220.4375,
+        "process_hwm_mb": 2222.4140625
+      },
+      "jetson_budget": {
+        "backend": "pytorch_fp32",
+        "framework_overhead_mb": 1450.0,
+        "model_and_workspace_mb": 82.9,
+        "perception_total_mb": 1532.9,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 3532.9,
+        "remaining_mb": 563.1,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "PASS"
+      },
+      "model_name": "ddrnet23_slim_focal_dice_kd"
+    },
+    {
+      "backend": "onnx_gpu",
+      "precision": "FP32",
+      "artifact_path": "engines/ddrnet23_slim_focal_dice_kd.onnx",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.639129680638531,
+        "overall_miou": 0.639129680638531,
+        "terrain_miou": 0.5817720282065377,
+        "hazard_miou": 0.3680384267495046,
+        "high_resistance_iou": 0.705936161364336,
+        "water_hazard_iou": 0.030140692134673238,
+        "rigid_obstacle_iou": 0.844194222214394,
+        "pixel_accuracy": 0.9059487025650245,
+        "cost_mae": 10.040268738154793,
+        "argmax_agreement_vs_fp32_pct": 99.99781188851689,
+        "per_class_iou": {
+          "sky_void": 0.9259179427984975,
+          "smooth_trail": 0.5092007213189452,
+          "traversable_ground": 0.81938834400034,
+          "compliant_vegetation": null,
+          "high_resistance": 0.705936161364336,
+          "water_hazard": 0.030140692134673238,
+          "rigid_obstacle": 0.844194222214394
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 3.483858920299099,
+        "std_ms": 0.31793356597883776,
+        "min_ms": 3.3196320000570267,
+        "p50_ms": 3.383781498996541,
+        "p95_ms": 4.016460894490591,
+        "p99_ms": 4.575024309451691,
+        "max_ms": 6.495252004242502,
+        "fps": 287.03802963242475,
+        "p95_fps": 248.97541050921404,
+        "e2e_mean_ms": 24.45576373380997,
+        "e2e_fps": 40.8901562382002
+      },
+      "memory": {
+        "artifact_size_mb": 21.771711349487305,
+        "peak_vram_delta_mb": 70.0,
+        "engine_device_memory_mb": 0.0,
+        "process_rss_mb": 2477.43359375,
+        "process_hwm_mb": 2499.53515625
+      },
+      "jetson_budget": {
+        "backend": "onnx_gpu",
+        "framework_overhead_mb": 480.0,
+        "model_and_workspace_mb": 70.0,
+        "perception_total_mb": 550.0,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 2550.0,
+        "remaining_mb": 1546.0,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "PASS"
+      },
+      "model_name": "ddrnet23_slim_focal_dice_kd"
+    },
+    {
+      "backend": "tensorrt_fp16",
+      "precision": "FP16",
+      "artifact_path": "engines/ddrnet23_slim_focal_dice_kd_fp16.engine",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.6391464987417691,
+        "overall_miou": 0.6391464987417691,
+        "terrain_miou": 0.5817934697781166,
+        "hazard_miou": 0.36797451408947646,
+        "high_resistance_iou": 0.7058514836518813,
+        "water_hazard_iou": 0.03009754452707159,
+        "rigid_obstacle_iou": 0.8442897738157371,
+        "pixel_accuracy": 0.9059816868958492,
+        "cost_mae": 10.037479705329112,
+        "argmax_agreement_vs_fp32_pct": 99.9730303590723,
+        "per_class_iou": {
+          "sky_void": 0.9259116435600314,
+          "smooth_trail": 0.5092723239129238,
+          "traversable_ground": 0.8194562229829696,
+          "compliant_vegetation": null,
+          "high_resistance": 0.7058514836518813,
+          "water_hazard": 0.03009754452707159,
+          "rigid_obstacle": 0.8442897738157371
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 2.4012741052138153,
+        "std_ms": 0.14395092398749237,
+        "min_ms": 2.2234019997995347,
+        "p50_ms": 2.4111699967761524,
+        "p95_ms": 2.6320707947888877,
+        "p99_ms": 2.74087096840958,
+        "max_ms": 3.4702799894148484,
+        "fps": 416.4455852119213,
+        "p95_fps": 379.92899050430276,
+        "e2e_mean_ms": 23.122463234176394,
+        "e2e_fps": 43.247987460174215
+      },
+      "memory": {
+        "artifact_size_mb": 11.593997955322266,
+        "peak_vram_delta_mb": 52.0,
+        "engine_device_memory_mb": 6.189453125,
+        "process_rss_mb": 2734.6875,
+        "process_hwm_mb": 2758.6171875
+      },
+      "jetson_budget": {
+        "backend": "tensorrt_fp16",
+        "framework_overhead_mb": 210.0,
+        "model_and_workspace_mb": 52.0,
+        "perception_total_mb": 262.0,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 2262.0,
+        "remaining_mb": 1834.0,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "PASS"
+      },
+      "model_name": "ddrnet23_slim_focal_dice_kd"
+    },
+    {
+      "backend": "tensorrt_int8",
+      "precision": "INT8",
+      "artifact_path": "engines/ddrnet23_slim_focal_dice_kd_int8.engine",
+      "input_size": [
+        384,
+        512
+      ],
+      "accuracy": {
+        "num_frames": 3596,
+        "miou": 0.638825852516184,
+        "overall_miou": 0.638825852516184,
+        "terrain_miou": 0.5814277131817011,
+        "hazard_miou": 0.36763929722454775,
+        "high_resistance_iou": 0.7067818214355865,
+        "water_hazard_iou": 0.028496773013508923,
+        "rigid_obstacle_iou": 0.8444322374647727,
+        "pixel_accuracy": 0.9060293331294754,
+        "cost_mae": 10.060288047287877,
+        "argmax_agreement_vs_fp32_pct": 99.6618889683832,
+        "per_class_iou": {
+          "sky_void": 0.925816549188599,
+          "smooth_trail": 0.5078647464791687,
+          "traversable_ground": 0.8195629875154685,
+          "compliant_vegetation": null,
+          "high_resistance": 0.7067818214355865,
+          "water_hazard": 0.028496773013508923,
+          "rigid_obstacle": 0.8444322374647727
+        }
+      },
+      "latency": {
+        "warmup_iters": 30,
+        "timed_iters": 200,
+        "mean_ms": 2.346827159708482,
+        "std_ms": 0.1495875711490841,
+        "min_ms": 2.0990140037611127,
+        "p50_ms": 2.3425504987244494,
+        "p95_ms": 2.5531398481689394,
+        "p99_ms": 2.682550309691577,
+        "max_ms": 3.1017970031825826,
+        "fps": 426.10722134484666,
+        "p95_fps": 391.67458872931695,
+        "e2e_mean_ms": 22.154268066030152,
+        "e2e_fps": 45.13802925104675
+      },
+      "memory": {
+        "artifact_size_mb": 7.648288726806641,
+        "peak_vram_delta_mb": 41.75,
+        "engine_device_memory_mb": 3.11962890625,
+        "process_rss_mb": 2750.1953125,
+        "process_hwm_mb": 2768.65625
+      },
+      "jetson_budget": {
+        "backend": "tensorrt_int8",
+        "framework_overhead_mb": 210.0,
+        "model_and_workspace_mb": 41.8,
+        "perception_total_mb": 251.8,
+        "os_and_ros2_mb": 2000.0,
+        "total_unified_mb": 2251.8,
+        "remaining_mb": 1844.2,
+        "budget_total_mb": 4096.0,
+        "safety_margin_mb": 512.0,
+        "status": "PASS"
+      },
+      "model_name": "ddrnet23_slim_focal_dice_kd"
+    }
+  ]
+}
