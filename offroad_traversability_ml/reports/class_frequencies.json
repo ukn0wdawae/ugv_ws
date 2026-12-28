@@ -1,0 +1,218 @@
+{
+  "rugd_train": {
+    "num_images": 4779,
+    "total_pixels": 1808373600,
+    "pixel_counts": {
+      "sky_void": 148974190,
+      "smooth_trail": 35882287,
+      "traversable_ground": 638040313,
+      "compliant_vegetation": 0,
+      "high_resistance": 166755225,
+      "water_hazard": 1909150,
+      "rigid_obstacle": 816812435
+    },
+    "pixel_percentages": {
+      "sky_void": 8.238,
+      "smooth_trail": 1.9842,
+      "traversable_ground": 35.2825,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 9.2213,
+      "water_hazard": 0.1056,
+      "rigid_obstacle": 45.1683
+    }
+  },
+  "rellis3d_train": {
+    "num_images": 3302,
+    "total_pixels": 7607808000,
+    "pixel_counts": {
+      "sky_void": 2283971292,
+      "smooth_trail": 80752759,
+      "traversable_ground": 2555246362,
+      "compliant_vegetation": 0,
+      "high_resistance": 277155147,
+      "water_hazard": 10952325,
+      "rigid_obstacle": 2399730115
+    },
+    "pixel_percentages": {
+      "sky_void": 30.0214,
+      "smooth_trail": 1.0614,
+      "traversable_ground": 33.5872,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 3.643,
+      "water_hazard": 0.144,
+      "rigid_obstacle": 31.543
+    }
+  },
+  "combined_train": {
+    "num_images": 8081,
+    "total_pixels": 9416181600,
+    "pixel_counts": {
+      "sky_void": 2432945482,
+      "smooth_trail": 116635046,
+      "traversable_ground": 3193286675,
+      "compliant_vegetation": 0,
+      "high_resistance": 443910372,
+      "water_hazard": 12861475,
+      "rigid_obstacle": 3216542550
+    },
+    "pixel_percentages": {
+      "sky_void": 25.8379,
+      "smooth_trail": 1.2387,
+      "traversable_ground": 33.9128,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 4.7143,
+      "water_hazard": 0.1366,
+      "rigid_obstacle": 34.1597
+    }
+  },
+  "rugd_val": {
+    "num_images": 733,
+    "total_pixels": 277367200,
+    "pixel_counts": {
+      "sky_void": 17689812,
+      "smooth_trail": 10849095,
+      "traversable_ground": 103310081,
+      "compliant_vegetation": 0,
+      "high_resistance": 15249455,
+      "water_hazard": 176061,
+      "rigid_obstacle": 130092696
+    },
+    "pixel_percentages": {
+      "sky_void": 6.3778,
+      "smooth_trail": 3.9115,
+      "traversable_ground": 37.2467,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 5.4979,
+      "water_hazard": 0.0635,
+      "rigid_obstacle": 46.9027
+    }
+  },
+  "rellis3d_val": {
+    "num_images": 983,
+    "total_pixels": 2264832000,
+    "pixel_counts": {
+      "sky_void": 540632110,
+      "smooth_trail": 11198935,
+      "traversable_ground": 776492298,
+      "compliant_vegetation": 0,
+      "high_resistance": 78687510,
+      "water_hazard": 0,
+      "rigid_obstacle": 857821147
+    },
+    "pixel_percentages": {
+      "sky_void": 23.8707,
+      "smooth_trail": 0.4945,
+      "traversable_ground": 34.2848,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 3.4743,
+      "water_hazard": 0.0,
+      "rigid_obstacle": 37.8757
+    }
+  },
+  "combined_val": {
+    "num_images": 1716,
+    "total_pixels": 2542199200,
+    "pixel_counts": {
+      "sky_void": 558321922,
+      "smooth_trail": 22048030,
+      "traversable_ground": 879802379,
+      "compliant_vegetation": 0,
+      "high_resistance": 93936965,
+      "water_hazard": 176061,
+      "rigid_obstacle": 987913843
+    },
+    "pixel_percentages": {
+      "sky_void": 21.9622,
+      "smooth_trail": 0.8673,
+      "traversable_ground": 34.6079,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 3.6951,
+      "water_hazard": 0.0069,
+      "rigid_obstacle": 38.8606
+    }
+  },
+  "rugd_test": {
+    "num_images": 1924,
+    "total_pixels": 728041600,
+    "pixel_counts": {
+      "sky_void": 51874302,
+      "smooth_trail": 14390603,
+      "traversable_ground": 197801913,
+      "compliant_vegetation": 0,
+      "high_resistance": 76478836,
+      "water_hazard": 6805703,
+      "rigid_obstacle": 380690243
+    },
+    "pixel_percentages": {
+      "sky_void": 7.1252,
+      "smooth_trail": 1.9766,
+      "traversable_ground": 27.169,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 10.5047,
+      "water_hazard": 0.9348,
+      "rigid_obstacle": 52.2896
+    }
+  },
+  "rellis3d_test": {
+    "num_images": 1672,
+    "total_pixels": 3852288000,
+    "pixel_counts": {
+      "sky_void": 1169368165,
+      "smooth_trail": 130556249,
+      "traversable_ground": 1364548539,
+      "compliant_vegetation": 0,
+      "high_resistance": 85337457,
+      "water_hazard": 959662,
+      "rigid_obstacle": 1101517928
+    },
+    "pixel_percentages": {
+      "sky_void": 30.3552,
+      "smooth_trail": 3.3891,
+      "traversable_ground": 35.4218,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 2.2152,
+      "water_hazard": 0.0249,
+      "rigid_obstacle": 28.5939
+    }
+  },
+  "combined_test": {
+    "num_images": 3596,
+    "total_pixels": 4580329600,
+    "pixel_counts": {
+      "sky_void": 1221242467,
+      "smooth_trail": 144946852,
+      "traversable_ground": 1562350452,
+      "compliant_vegetation": 0,
+      "high_resistance": 161816293,
+      "water_hazard": 7765365,
+      "rigid_obstacle": 1482208171
+    },
+    "pixel_percentages": {
+      "sky_void": 26.6628,
+      "smooth_trail": 3.1646,
+      "traversable_ground": 34.11,
+      "compliant_vegetation": 0.0,
+      "high_resistance": 3.5329,
+      "water_hazard": 0.1695,
+      "rigid_obstacle": 32.3603
+    }
+  },
+  "enet_weights_all_present": {
+    "sky_void": 0.2335,
+    "smooth_trail": 1.7991,
+    "traversable_ground": 0.1869,
+    "compliant_vegetation": 0.0,
+    "high_resistance": 0.8824,
+    "water_hazard": 2.7124,
+    "rigid_obstacle": 0.1858
+  },
+  "enet_weights_ignore_sky": {
+    "sky_void": 0.0,
+    "smooth_trail": 1.5144,
+    "traversable_ground": 0.1399,
+    "compliant_vegetation": 0.0,
+    "high_resistance": 0.6801,
+    "water_hazard": 2.5264,
+    "rigid_obstacle": 0.1391
+  }
+}
