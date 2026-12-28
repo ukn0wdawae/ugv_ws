@@ -162,9 +162,9 @@
           </geometry>
           <material>
             <script>
-              <uri>model://hill/materials/scripts</uri>
-              <uri>model://hill/materials/textures</uri>
-              <name>vrc/hill</name>
+              <uri>model://camino_dataset/materials/scripts</uri>
+              <uri>model://camino_dataset/materials/textures</uri>
+              <name>vrc/camino</name>
             </script>
           </material>
           <transparency>0</transparency>

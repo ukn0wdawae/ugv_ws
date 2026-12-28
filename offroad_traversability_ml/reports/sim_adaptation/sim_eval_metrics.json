@@ -1,0 +1,1324 @@
+{
+  "dataset_root": "/root/ugv_ws/datasets/gazebo_sim",
+  "checkpoint": "/root/ugv_ws/offroad_traversability_ml/checkpoints/segformer_b0_gazebo_4world.pth",
+  "engine": "/root/ugv_ws/offroad_traversability_ml/engines/segformer_b0_gazebo_4world_fp16.engine",
+  "num_val_images": 111,
+  "image_size": [
+    384,
+    512
+  ],
+  "models": {
+    "pytorch_fp32": {
+      "overall_miou": 0.8556160900328725,
+      "terrain_miou": 0.8501478445165415,
+      "hazard_miou": 0.8314524565752445,
+      "selection_score": 0.840800150545893,
+      "pixel_accuracy": 0.9527221313109985,
+      "terrain_pixel_accuracy": 0.9679625365724279,
+      "traversability_cost_mae": 1.0635884553510746,
+      "per_class_iou": {
+        "sky_void": 0.88842556313086,
+        "smooth_trail": 0.9475214603881831,
+        "traversable_ground": 0.9689768820613931,
+        "compliant_vegetation": 0.6896769013689041,
+        "high_resistance": 0.7552506216855919,
+        "water_hazard": 0.9076542914648971,
+        "rigid_obstacle": 0.8318069101302791
+      },
+      "per_class_precision": {
+        "sky_void": 0.9643105479314273,
+        "smooth_trail": 0.9598429677174624,
+        "traversable_ground": 0.9913235504317505,
+        "compliant_vegetation": 0.7285604447800874,
+        "high_resistance": 0.7936527926452994,
+        "water_hazard": 0.913308513411447,
+        "rigid_obstacle": 0.8895540611482338
+      },
+      "per_class_recall": {
+        "sky_void": 0.9186309989168084,
+        "smooth_trail": 0.9866331127696881,
+        "traversable_ground": 0.9772649318960369,
+        "compliant_vegetation": 0.9281736495663985,
+        "high_resistance": 0.9397904783208441,
+        "water_hazard": 0.9932254148706505,
+        "rigid_obstacle": 0.9276065152105137
+      },
+      "per_class_gt_pixels": {
+        "sky_void": 6742113,
+        "smooth_trail": 1615709,
+        "traversable_ground": 10134212,
+        "compliant_vegetation": 1148520,
+        "high_resistance": 26823,
+        "water_hazard": 137573,
+        "rigid_obstacle": 2018538
+      },
+      "present_classes": [
+        "sky_void",
+        "smooth_trail",
+        "traversable_ground",
+        "compliant_vegetation",
+        "high_resistance",
+        "water_hazard",
+        "rigid_obstacle"
+      ],
+      "confusion_matrix": [
+        [
+          6193514,
+          10817,
+          58367,
+          254627,
+          3677,
+          8524,
+          212587
+        ],
+        [
+          1476,
+          1594112,
+          16372,
+          3521,
+          0,
+          0,
+          228
+        ],
+        [
+          85314,
+          53317,
+          9903810,
+          75135,
+          2626,
+          3553,
+          10457
+        ],
+        [
+          63328,
+          1180,
+          8755,
+          1066026,
+          44,
+          0,
+          9187
+        ],
+        [
+          170,
+          0,
+          525,
+          18,
+          25208,
+          893,
+          9
+        ],
+        [
+          688,
+          0,
+          71,
+          6,
+          159,
+          136641,
+          8
+        ],
+        [
+          78248,
+          1379,
+          2592,
+          63862,
+          48,
+          0,
+          1872409
+        ]
+      ],
+      "latency_ms_per_image_mean": 7.565065198300012,
+      "latency_ms_per_image_p95": 8.354255500307772
+    },
+    "tensorrt_fp16": {
+      "overall_miou": 0.8556085611540466,
+      "terrain_miou": 0.8501386308876054,
+      "hazard_miou": 0.8313816989105833,
+      "selection_score": 0.8407601648990943,
+      "pixel_accuracy": 0.9527274008627769,
+      "terrain_pixel_accuracy": 0.9679710901691656,
+      "traversability_cost_mae": 1.0634134437862097,
+      "per_class_iou": {
+        "sky_void": 0.8884281427526942,
+        "smooth_trail": 0.947548586047352,
+        "traversable_ground": 0.9689785826302957,
+        "compliant_vegetation": 0.689730233400845,
+        "high_resistance": 0.7551766503850649,
+        "water_hazard": 0.9075867474361018,
+        "rigid_obstacle": 0.8318109854259731
+      },
+      "per_class_precision": {
+        "sky_void": 0.9643158752223369,
+        "smooth_trail": 0.9598585019267822,
+        "traversable_ground": 0.9913128417920463,
+        "compliant_vegetation": 0.7286789909256594,
+        "high_resistance": 0.7937572836939746,
+        "water_hazard": 0.9132524161531367,
+        "rigid_obstacle": 0.8895113445755386
+      },
+      "per_class_recall": {
+        "sky_void": 0.9186289224164591,
+        "smooth_trail": 0.9866461101596884,
+        "traversable_ground": 0.9772770690015169,
+        "compliant_vegetation": 0.9280778741336677,
+        "high_resistance": 0.9395295082578384,
+        "water_hazard": 0.9932108771343214,
+        "rigid_obstacle": 0.9276580376490311
+      },
+      "per_class_gt_pixels": {
+        "sky_void": 6742113,
+        "smooth_trail": 1615709,
+        "traversable_ground": 10134212,
+        "compliant_vegetation": 1148520,
+        "high_resistance": 26823,
+        "water_hazard": 137573,
+        "rigid_obstacle": 2018538
+      },
+      "present_classes": [
+        "sky_void",
+        "smooth_trail",
+        "traversable_ground",
+        "compliant_vegetation",
+        "high_resistance",
+        "water_hazard",
+        "rigid_obstacle"
+      ],
+      "confusion_matrix": [
+        [
+          6193500,
+          10825,
+          58449,
+          254465,
+          3671,
+          8526,
+          212677
+        ],
+        [
+          1477,
+          1594133,
+          16352,
+          3519,
+          0,
+          0,
+          228
+        ],
+        [
+          85252,
+          53279,
+          9903933,
+          75113,
+          2623,
+          3554,
+          10458
+        ],
+        [
+          63375,
+          1182,
+          8793,
+          1065916,
+          44,
+          0,
+          9210
+        ],
+        [
+          169,
+          0,
+          527,
+          18,
+          25201,
+          899,
+          9
+        ],
+        [
+          689,
+          0,
+          71,
+          6,
+          160,
+          136639,
+          8
+        ],
+        [
+          78226,
+          1381,
+          2599,
+          63769,
+          50,
+          0,
+          1872513
+        ]
+      ],
+      "latency_ms_per_image_mean": 3.8825364691375226,
+      "latency_ms_per_image_p95": 4.824923998967279
+    }
+  },
+  "worlds": {
+    "pytorch_fp32": {
+      "forest": {
+        "overall_miou": 0.8524475914944449,
+        "terrain_miou": 0.8429748657183619,
+        "hazard_miou": 0.0,
+        "selection_score": 0.42148743285918094,
+        "pixel_accuracy": 0.9536613464355469,
+        "terrain_pixel_accuracy": 0.9654018948419335,
+        "traversability_cost_mae": 0.9348945228442993,
+        "per_class_iou": {
+          "sky_void": 0.890338494598777,
+          "smooth_trail": 0.955763771698009,
+          "traversable_ground": 0.9604851283338073,
+          "compliant_vegetation": 0.5672330527367567,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8884175101048748
+        },
+        "per_class_precision": {
+          "sky_void": 0.9571468729236587,
+          "smooth_trail": 0.9697263912317909,
+          "traversable_ground": 0.9885299045250977,
+          "compliant_vegetation": 0.6543450105038762,
+          "high_resistance": 0.0,
+          "water_hazard": null,
+          "rigid_obstacle": 0.9171641315854406
+        },
+        "per_class_recall": {
+          "sky_void": 0.9273026321218893,
+          "smooth_trail": 0.9851586536253846,
+          "traversable_ground": 0.9713100748504903,
+          "compliant_vegetation": 0.8099146295628696,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.9659227126032105
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 1211722,
+          "smooth_trail": 544425,
+          "traversable_ground": 1568460,
+          "compliant_vegetation": 130373,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 477180
+        },
+        "present_classes": [
+          "sky_void",
+          "smooth_trail",
+          "traversable_ground",
+          "compliant_vegetation",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            1123633,
+            1633,
+            8149,
+            41195,
+            0,
+            0,
+            37112
+          ],
+          [
+            506,
+            536345,
+            7570,
+            4,
+            0,
+            0,
+            0
+          ],
+          [
+            17561,
+            15042,
+            1523461,
+            10123,
+            36,
+            0,
+            2237
+          ],
+          [
+            21108,
+            0,
+            1394,
+            105591,
+            0,
+            0,
+            2280
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            11132,
+            69,
+            564,
+            4456,
+            40,
+            0,
+            460919
+          ]
+        ]
+      },
+      "hill": {
+        "overall_miou": 0.8100867585952216,
+        "terrain_miou": 0.8433634804177945,
+        "hazard_miou": 0.0,
+        "selection_score": 0.42168174020889726,
+        "pixel_accuracy": 0.8988075256347656,
+        "terrain_pixel_accuracy": 0.9405098557354961,
+        "traversability_cost_mae": 2.1179562532397362,
+        "per_class_iou": {
+          "sky_void": 0.67697987130493,
+          "smooth_trail": 0.9436801452798967,
+          "traversable_ground": 0.9046508560198068,
+          "compliant_vegetation": 0.7247105406488936,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.800412379722581
+        },
+        "per_class_precision": {
+          "sky_void": 0.8979619113473963,
+          "smooth_trail": 0.9576686603320405,
+          "traversable_ground": 0.9715839057297607,
+          "compliant_vegetation": 0.7448363659047481,
+          "high_resistance": null,
+          "water_hazard": 0.0,
+          "rigid_obstacle": 0.8946864305597589
+        },
+        "per_class_recall": {
+          "sky_void": 0.7333981687893061,
+          "smooth_trail": 0.9847573405012648,
+          "traversable_ground": 0.929237066564009,
+          "compliant_vegetation": 0.9640556725936456,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8836686025122195
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 1108447,
+          "smooth_trail": 802091,
+          "traversable_ground": 2044333,
+          "compliant_vegetation": 941289,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 608864
+        },
+        "present_classes": [
+          "sky_void",
+          "smooth_trail",
+          "traversable_ground",
+          "compliant_vegetation",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            812933,
+            6688,
+            40111,
+            193052,
+            0,
+            12,
+            55651
+          ],
+          [
+            745,
+            789865,
+            7792,
+            3517,
+            0,
+            0,
+            172
+          ],
+          [
+            50026,
+            25736,
+            1899670,
+            63743,
+            0,
+            0,
+            5158
+          ],
+          [
+            23996,
+            1180,
+            6307,
+            907455,
+            0,
+            0,
+            2351
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            17609,
+            1310,
+            1350,
+            50561,
+            0,
+            0,
+            538034
+          ]
+        ]
+      },
+      "park": {
+        "overall_miou": 0.9170480906081876,
+        "terrain_miou": 0.9114989012910013,
+        "hazard_miou": 0.0,
+        "selection_score": 0.45574945064550065,
+        "pixel_accuracy": 0.9728827843299279,
+        "terrain_pixel_accuracy": 0.9827468413293263,
+        "traversability_cost_mae": 0.2473629379534942,
+        "per_class_iou": {
+          "sky_void": 0.9336956585597466,
+          "smooth_trail": 0.9426397939508241,
+          "traversable_ground": 0.9890151395927104,
+          "compliant_vegetation": null,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8028417703294694
+        },
+        "per_class_precision": {
+          "sky_void": 0.9764599232217593,
+          "smooth_trail": 0.9469412858369888,
+          "traversable_ground": 0.9977138502571918,
+          "compliant_vegetation": null,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8541454730417091
+        },
+        "per_class_recall": {
+          "sky_void": 0.9551963003071785,
+          "smooth_trail": 0.9952041843584343,
+          "traversable_ground": 0.9912615539922395,
+          "compliant_vegetation": null,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.9303929366680028
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 1830206,
+          "smooth_trail": 269193,
+          "traversable_ground": 2535920,
+          "compliant_vegetation": 0,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 476489
+        },
+        "present_classes": [
+          "sky_void",
+          "smooth_trail",
+          "traversable_ground",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            1748206,
+            2496,
+            4535,
+            0,
+            0,
+            0,
+            74969
+          ],
+          [
+            225,
+            267902,
+            1010,
+            0,
+            0,
+            0,
+            56
+          ],
+          [
+            8968,
+            12515,
+            2513760,
+            0,
+            0,
+            0,
+            677
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            32952,
+            0,
+            215,
+            0,
+            0,
+            0,
+            443322
+          ]
+        ]
+      },
+      "lake": {
+        "overall_miou": 0.8250380705875066,
+        "terrain_miou": 0.799710747254939,
+        "hazard_miou": 0.832350456352172,
+        "selection_score": 0.8160306018035555,
+        "pixel_accuracy": 0.9788477442286037,
+        "terrain_pixel_accuracy": 0.9848644751661307,
+        "traversability_cost_mae": 0.7204193112197449,
+        "per_class_iou": {
+          "sky_void": 0.9516746872503447,
+          "smooth_trail": null,
+          "traversable_ground": 0.9934225420115878,
+          "compliant_vegetation": 0.49340634778721504,
+          "high_resistance": 0.756974265037086,
+          "water_hazard": 0.9077266476672579,
+          "rigid_obstacle": 0.847023933771548
+        },
+        "per_class_precision": {
+          "sky_void": 0.9826112023713564,
+          "smooth_trail": 0.0,
+          "traversable_ground": 0.9980664740437035,
+          "compliant_vegetation": 0.6345062157177418,
+          "high_resistance": 0.795556397147005,
+          "water_hazard": 0.9133817739423392,
+          "rigid_obstacle": 0.892492327994572
+        },
+        "per_class_recall": {
+          "sky_void": 0.9679767013486703,
+          "smooth_trail": null,
+          "traversable_ground": 0.9953380994450131,
+          "compliant_vegetation": 0.6893231673996201,
+          "high_resistance": 0.9397904783208441,
+          "water_hazard": 0.9932254148706505,
+          "rigid_obstacle": 0.9432659729608228
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 2591738,
+          "smooth_trail": 0,
+          "traversable_ground": 3985499,
+          "compliant_vegetation": 76858,
+          "high_resistance": 26823,
+          "water_hazard": 137573,
+          "rigid_obstacle": 456005
+        },
+        "present_classes": [
+          "sky_void",
+          "traversable_ground",
+          "compliant_vegetation",
+          "high_resistance",
+          "water_hazard",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            2508742,
+            0,
+            5572,
+            20380,
+            3677,
+            8512,
+            44855
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            8759,
+            24,
+            3966919,
+            1269,
+            2590,
+            3553,
+            2385
+          ],
+          [
+            18224,
+            0,
+            1054,
+            52980,
+            44,
+            0,
+            4556
+          ],
+          [
+            170,
+            0,
+            525,
+            18,
+            25208,
+            893,
+            9
+          ],
+          [
+            688,
+            0,
+            71,
+            6,
+            159,
+            136641,
+            8
+          ],
+          [
+            16555,
+            0,
+            463,
+            8845,
+            8,
+            0,
+            430134
+          ]
+        ]
+      }
+    },
+    "tensorrt_fp16": {
+      "forest": {
+        "overall_miou": 0.8524538100029491,
+        "terrain_miou": 0.8429781044184457,
+        "hazard_miou": 0.0,
+        "selection_score": 0.42148905220922284,
+        "pixel_accuracy": 0.9536705017089844,
+        "terrain_pixel_accuracy": 0.9654070410720627,
+        "traversability_cost_mae": 0.934711670855024,
+        "per_class_iou": {
+          "sky_void": 0.8903566323409623,
+          "smooth_trail": 0.9557994115854582,
+          "traversable_ground": 0.960503743399795,
+          "compliant_vegetation": 0.567203954437997,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8884053082505324
+        },
+        "per_class_precision": {
+          "sky_void": 0.9571484913042256,
+          "smooth_trail": 0.9697274859024171,
+          "traversable_ground": 0.9885377356042006,
+          "compliant_vegetation": 0.6544214735145523,
+          "high_resistance": 0.0,
+          "water_hazard": null,
+          "rigid_obstacle": 0.9171530166967464
+        },
+        "per_class_recall": {
+          "sky_void": 0.9273207881015613,
+          "smooth_trail": 0.9851953896312623,
+          "traversable_ground": 0.9713215510755773,
+          "compliant_vegetation": 0.8097382126667332,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.9659206169579614
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 1211722,
+          "smooth_trail": 544425,
+          "traversable_ground": 1568460,
+          "compliant_vegetation": 130373,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 477180
+        },
+        "present_classes": [
+          "sky_void",
+          "smooth_trail",
+          "traversable_ground",
+          "compliant_vegetation",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            1123655,
+            1636,
+            8152,
+            41168,
+            0,
+            0,
+            37111
+          ],
+          [
+            506,
+            536365,
+            7550,
+            4,
+            0,
+            0,
+            0
+          ],
+          [
+            17545,
+            15039,
+            1523479,
+            10121,
+            36,
+            0,
+            2240
+          ],
+          [
+            21123,
+            0,
+            1398,
+            105568,
+            0,
+            0,
+            2284
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            11132,
+            69,
+            565,
+            4454,
+            42,
+            0,
+            460918
+          ]
+        ]
+      },
+      "hill": {
+        "overall_miou": 0.8101144800561301,
+        "terrain_miou": 0.8433971935706948,
+        "hazard_miou": 0.0,
+        "selection_score": 0.4216985967853474,
+        "pixel_accuracy": 0.8988246009463355,
+        "terrain_pixel_accuracy": 0.9405328281524468,
+        "traversability_cost_mae": 2.117535836508436,
+        "per_class_iou": {
+          "sky_void": 0.6769836259978714,
+          "smooth_trail": 0.9437411658719187,
+          "traversable_ground": 0.9046588206162396,
+          "compliant_vegetation": 0.7247713823133098,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8004174054813105
+        },
+        "per_class_precision": {
+          "sky_void": 0.8979779848335054,
+          "smooth_trail": 0.9577291449676196,
+          "traversable_ground": 0.9715348097948238,
+          "compliant_vegetation": 0.7449355221116303,
+          "high_resistance": null,
+          "water_hazard": 0.0,
+          "rigid_obstacle": 0.894616958981683
+        },
+        "per_class_recall": {
+          "sky_void": 0.7333918536474906,
+          "smooth_trail": 0.9847598339839245,
+          "traversable_ground": 0.9292903846878174,
+          "compliant_vegetation": 0.9639972420797438,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8837425106427708
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 1108447,
+          "smooth_trail": 802091,
+          "traversable_ground": 2044333,
+          "compliant_vegetation": 941289,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 608864
+        },
+        "present_classes": [
+          "sky_void",
+          "smooth_trail",
+          "traversable_ground",
+          "compliant_vegetation",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            812926,
+            6692,
+            40173,
+            192946,
+            0,
+            14,
+            55696
+          ],
+          [
+            746,
+            789867,
+            7791,
+            3515,
+            0,
+            0,
+            172
+          ],
+          [
+            49987,
+            25676,
+            1899779,
+            63729,
+            0,
+            0,
+            5162
+          ],
+          [
+            24014,
+            1182,
+            6339,
+            907400,
+            0,
+            0,
+            2354
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            17612,
+            1312,
+            1359,
+            50502,
+            0,
+            0,
+            538079
+          ]
+        ]
+      },
+      "park": {
+        "overall_miou": 0.9170290555213163,
+        "terrain_miou": 0.9114732103922604,
+        "hazard_miou": 0.0,
+        "selection_score": 0.4557366051961302,
+        "pixel_accuracy": 0.9728794586964142,
+        "terrain_pixel_accuracy": 0.9827508028091158,
+        "traversability_cost_mae": 0.24723230167003798,
+        "per_class_iou": {
+          "sky_void": 0.933696590908484,
+          "smooth_trail": 0.9425599960594877,
+          "traversable_ground": 0.9890096530451256,
+          "compliant_vegetation": null,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8028499820721676
+        },
+        "per_class_precision": {
+          "sky_void": 0.9764780730687315,
+          "smooth_trail": 0.9468641207344443,
+          "traversable_ground": 0.99771186211955,
+          "compliant_vegetation": null,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.8541140886585624
+        },
+        "per_class_recall": {
+          "sky_void": 0.9551799087097299,
+          "smooth_trail": 0.9952004695515857,
+          "traversable_ground": 0.9912580049843843,
+          "compliant_vegetation": null,
+          "high_resistance": null,
+          "water_hazard": null,
+          "rigid_obstacle": 0.930441206407703
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 1830206,
+          "smooth_trail": 269193,
+          "traversable_ground": 2535920,
+          "compliant_vegetation": 0,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 476489
+        },
+        "present_classes": [
+          "sky_void",
+          "smooth_trail",
+          "traversable_ground",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            1748176,
+            2497,
+            4539,
+            0,
+            0,
+            0,
+            74994
+          ],
+          [
+            225,
+            267901,
+            1011,
+            0,
+            0,
+            0,
+            56
+          ],
+          [
+            8957,
+            12537,
+            2513751,
+            0,
+            0,
+            0,
+            675
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            32929,
+            0,
+            215,
+            0,
+            0,
+            0,
+            443345
+          ]
+        ]
+      },
+      "lake": {
+        "overall_miou": 0.8250274364540665,
+        "terrain_miou": 0.7996990656563796,
+        "hazard_miou": 0.8323085286715639,
+        "selection_score": 0.8160037971639718,
+        "pixel_accuracy": 0.9788480191617399,
+        "terrain_pixel_accuracy": 0.9848646887154963,
+        "traversability_cost_mae": 0.7204481645752354,
+        "per_class_iou": {
+          "sky_void": 0.9516692904425014,
+          "smooth_trail": null,
+          "traversable_ground": 0.9934203112392623,
+          "compliant_vegetation": 0.4934162092648333,
+          "high_resistance": 0.7569459045444988,
+          "water_hazard": 0.9076711527986289,
+          "rigid_obstacle": 0.8470417504346748
+        },
+        "per_class_precision": {
+          "sky_void": 0.9826050513971929,
+          "smooth_trail": 0.0,
+          "traversable_ground": 0.9980629609399433,
+          "compliant_vegetation": 0.6348757179342678,
+          "high_resistance": 0.7957121657036406,
+          "water_hazard": 0.9133378786663459,
+          "rigid_obstacle": 0.8924394782756625
+        },
+        "per_class_recall": {
+          "sky_void": 0.9679770871901403,
+          "smooth_trail": null,
+          "traversable_ground": 0.9953393539930634,
+          "compliant_vegetation": 0.6889068151656301,
+          "high_resistance": 0.9395295082578384,
+          "water_hazard": 0.9932108771343214,
+          "rigid_obstacle": 0.943347112422013
+        },
+        "per_class_gt_pixels": {
+          "sky_void": 2591738,
+          "smooth_trail": 0,
+          "traversable_ground": 3985499,
+          "compliant_vegetation": 76858,
+          "high_resistance": 26823,
+          "water_hazard": 137573,
+          "rigid_obstacle": 456005
+        },
+        "present_classes": [
+          "sky_void",
+          "traversable_ground",
+          "compliant_vegetation",
+          "high_resistance",
+          "water_hazard",
+          "rigid_obstacle"
+        ],
+        "confusion_matrix": [
+          [
+            2508743,
+            0,
+            5585,
+            20351,
+            3671,
+            8512,
+            44876
+          ],
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            8763,
+            27,
+            3966924,
+            1263,
+            2587,
+            3554,
+            2381
+          ],
+          [
+            18238,
+            0,
+            1056,
+            52948,
+            44,
+            0,
+            4572
+          ],
+          [
+            169,
+            0,
+            527,
+            18,
+            25201,
+            899,
+            9
+          ],
+          [
+            689,
+            0,
+            71,
+            6,
+            160,
+            136639,
+            8
+          ],
+          [
+            16553,
+            0,
+            460,
+            8813,
+            8,
+            0,
+            430171
+          ]
+        ]
+      }
+    }
+  },
+  "parity": {
+    "pixel_disagreement_rate": 9.613495331268769e-05
+  },
+  "dataset_sanity": {
+    "dataset_root": "/root/ugv_ws/datasets/gazebo_sim",
+    "splits": {
+      "train": {
+        "images": 564,
+        "world_counts": {
+          "forest": 145,
+          "hill": 156,
+          "park": 143,
+          "lake": 120
+        },
+        "class_pixels": {
+          "sky_void": 44144253,
+          "smooth_trail": 22201786,
+          "traversable_ground": 77607203,
+          "compliant_vegetation": 7136038,
+          "high_resistance": 90696,
+          "water_hazard": 504668,
+          "rigid_obstacle": 21576156
+        }
+      },
+      "val": {
+        "images": 111,
+        "world_counts": {
+          "forest": 20,
+          "hill": 28,
+          "park": 26,
+          "lake": 37
+        },
+        "class_pixels": {
+          "sky_void": 10510207,
+          "smooth_trail": 2528939,
+          "traversable_ground": 15863819,
+          "compliant_vegetation": 1793079,
+          "high_resistance": 42374,
+          "water_hazard": 214822,
+          "rigid_obstacle": 3145960
+        }
+      },
+      "test": {
+        "images": 125,
+        "world_counts": {
+          "forest": 35,
+          "hill": 16,
+          "park": 31,
+          "lake": 43
+        },
+        "class_pixels": {
+          "sky_void": 11351472,
+          "smooth_trail": 2697689,
+          "traversable_ground": 19270979,
+          "compliant_vegetation": 1284316,
+          "high_resistance": 10926,
+          "water_hazard": 251156,
+          "rigid_obstacle": 3533462
+        }
+      }
+    },
+    "worlds": {
+      "forest": {
+        "splits": {
+          "train": 145,
+          "val": 20,
+          "test": 35
+        },
+        "class_pixels": {
+          "sky_void": 14934832,
+          "smooth_trail": 9058899,
+          "traversable_ground": 24338300,
+          "compliant_vegetation": 2621865,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 10486104
+        }
+      },
+      "hill": {
+        "splits": {
+          "train": 156,
+          "val": 28,
+          "test": 16
+        },
+        "class_pixels": {
+          "sky_void": 9659304,
+          "smooth_trail": 13581740,
+          "traversable_ground": 25759050,
+          "compliant_vegetation": 4386353,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 8053553
+        }
+      },
+      "park": {
+        "splits": {
+          "train": 143,
+          "val": 26,
+          "test": 31
+        },
+        "class_pixels": {
+          "sky_void": 21914049,
+          "smooth_trail": 4787775,
+          "traversable_ground": 29306509,
+          "compliant_vegetation": 0,
+          "high_resistance": 0,
+          "water_hazard": 0,
+          "rigid_obstacle": 5431667
+        }
+      },
+      "lake": {
+        "splits": {
+          "train": 120,
+          "val": 37,
+          "test": 43
+        },
+        "class_pixels": {
+          "sky_void": 19497747,
+          "smooth_trail": 0,
+          "traversable_ground": 33338142,
+          "compliant_vegetation": 3205215,
+          "high_resistance": 143996,
+          "water_hazard": 970646,
+          "rigid_obstacle": 4284254
+        }
+      }
+    }
+  }
+}

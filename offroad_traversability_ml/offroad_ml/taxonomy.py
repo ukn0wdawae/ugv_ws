@@ -320,8 +320,8 @@ GAZEBO_EMISSIVE_SPECS: Tuple[GazeboEmissiveSpec, ...] = (
         sdf_rgb=(0.298, 0.2235, 0.188),
         rgb_u8=_float_rgb_to_u8(0.298, 0.2235, 0.188),  # (76, 57, 48) — also matches camino_parque 0.1882
         unified_id=int(TraversabilityClass.SMOOTH_TRAIL),
-        worlds=("forest", "park"),
-        models=("camino", "camino_parque"),
+        worlds=("forest", "hill", "park"),
+        models=("camino", "path", "camino_parque"),
     ),
     GazeboEmissiveSpec(
         name="terrain_ground",
@@ -329,7 +329,7 @@ GAZEBO_EMISSIVE_SPECS: Tuple[GazeboEmissiveSpec, ...] = (
         rgb_u8=(0, 255, 0),
         unified_id=int(TraversabilityClass.TRAVERSABLE_GROUND),
         worlds=("forest", "hill", "park", "lake"),
-        models=("terrain", "hill", "path", "parque", "terreno_lago"),
+        models=("terrain", "hill", "parque", "terreno_lago"),
     ),
     GazeboEmissiveSpec(
         name="tall_grass_forest_lake",

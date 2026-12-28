@@ -313,6 +313,10 @@ def test_gazebo_collector_dry_run_and_xml_patching(tmp_path: Path) -> None:
         tagged_xml = build_patched_world_xml(tag_w, is_tagged=True, width=320, height=240)
         assert "libgazebo_ros_state.so" in tagged_xml
         assert "semantic_cam_rig" in tagged_xml
+        assert "<min_depth>0.05</min_depth>" in tagged_xml
+        if world == "hill":
+            assert "<name>vrc/camino</name>" in rgb_w.read_text()
+            assert "<emissive>0.298 0.2235 0.188 1</emissive>" in tagged_xml
         assert "<background>0.0000 1.0000 1.0000 1</background>" in tagged_xml
 
     res = collect_world_pairs(ws_root, tmp_path / "gazebo_sim", "forest", num_poses=12, dry_run=True)
@@ -354,3 +358,20 @@ def test_real_downloaded_rugd_and_rellis3d_if_present() -> None:
         img, mask = va[0]
         assert tuple(img.shape) == (3, 256, 256)
         assert tuple(mask.shape) == (256, 256)
+
+
+def test_capture_decodes_only_classes_present_in_the_world(tmp_path: Path) -> None:
+    from offroad_ml.sim_data.collect_gazebo_pairs import write_masks
+
+    # Emissive color blending can produce an orange edge on a Hill obstacle.
+    # Lake uses that same orange as an actual mud label.
+    rgb = np.array([[(255, 127, 0), (0, 255, 0), (76, 57, 48), (0, 255, 255)]], dtype=np.uint8)
+    path = tmp_path / "frame.png"
+    Image.fromarray(rgb).save(path)
+    vis = tmp_path / "vis"
+    vis.mkdir()
+    for world, expected in (("hill", [0, 2, 1, 0]), ("lake", [4, 2, 0, 0])):
+        masks = tmp_path / world
+        masks.mkdir()
+        write_masks(world, [path], masks, vis)
+        assert np.asarray(Image.open(masks / path.name)).tolist() == [expected]

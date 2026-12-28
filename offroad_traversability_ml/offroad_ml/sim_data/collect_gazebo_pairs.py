@@ -7,7 +7,7 @@ and captures paired training/validation imagery across all 4 NEGS-UGV worlds:
 How 1:1 pixel alignment is guaranteed
 -------------------------------------
 1. A deterministic list of diverse 6-DoF camera poses ``(x, y, z, roll, pitch, yaw)``
-   is generated at realistic ``3d_camera_link`` height (0.28–0.42 m above ground)
+   is generated at realistic ``3d_camera_link`` height (0.102 m above ground)
    covering trails, open ground, tall grass (``altaniv``), bushes, trees, rocks,
    park furniture, and lake shoreline views.
 2. Two temporary Gazebo world copies are created:
@@ -27,7 +27,7 @@ How 1:1 pixel alignment is guaranteed
    - ``<out>/<world>/mask/pose_XXXX.png`` (uint8 unified 7-class IDs)
    - ``<out>/<world>/mask_vis/pose_XXXX.png`` (colorized QA overlay)
    - ``<out>/<world>/poses.json`` and ``<out>/<world>/splits.json`` (spatially
-     blocked train/val/test split with zero nearby-viewpoint leakage).
+     blocked train/val/test split by camera position).
 
 Use ``--dry-run`` to test pose generation and world XML patching without launching
 Gazebo.
@@ -55,6 +55,7 @@ from PIL import Image
 
 from offroad_ml.taxonomy import (
     GAZEBO_CUSTOM_SKY_RGB,
+    GAZEBO_EMISSIVE_SPECS,
     colorize_mask,
     gazebo_rgb_to_unified,
 )
@@ -184,6 +185,138 @@ def load_terrain_height_grid(
     return data[z_key], data[m_key], obstacles
 
 
+def _load_world_scene_features(ws_root: Path, world_name: str) -> Dict[str, np.ndarray]:
+    """Load optional semantic landmark arrays (grass, bushes, mud, water) from ``world_scenes.npz``."""
+    npz_path = (
+        ws_root
+        / "src"
+        / "ugv_main"
+        / "ugv_audio"
+        / "config"
+        / "sim_truth"
+        / "world_scenes.npz"
+    )
+    if not npz_path.is_file():
+        return {}
+    data = np.load(npz_path, allow_pickle=True)
+    feats: Dict[str, np.ndarray] = {}
+    for suffix in ("grass", "bushes", "obstacles", "water_mask", "water_z", "mud_polygons"):
+        key = f"{world_name}_{suffix}"
+        if key in data:
+            feats[suffix] = data[key]
+    return feats
+
+
+def _find_gazebo_model_file(ws_root: Path, rel_uri: str) -> Optional[Path]:
+    for base in (
+        ws_root / "src" / "ugv_main" / "ugv_gazebo" / "models",
+        ws_root / "gazebo_models",
+        Path.home() / ".gazebo" / "models",
+    ):
+        cand = base / rel_uri
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_exposed_road_points(
+    ws_root: Path,
+    world_name: str,
+    *,
+    grid_z: Optional[np.ndarray],
+    grid_meta: Optional[np.ndarray],
+    bounds_xy: Tuple[float, float, float, float],
+) -> np.ndarray:
+    """Return ``(N, 2)`` XY coordinates of exposed trail/road vertices for a world."""
+    road_model_by_world = {
+        "forest": "camino",
+        "hill": "path",
+        "park": "camino_parque",
+    }
+    mname = road_model_by_world.get(world_name)
+    if mname is None or grid_z is None or grid_meta is None:
+        return np.zeros((0, 2), dtype=np.float64)
+
+    try:
+        _, tagged_world = resolve_world_files(ws_root, world_name)
+    except FileNotFoundError:
+        return np.zeros((0, 2), dtype=np.float64)
+
+    txt = tagged_world.read_text(encoding="utf-8")
+    # Resolve link world-frame translation from <state> when present
+    state_offset = np.zeros(3, dtype=np.float64)
+    state_m = re.search(r"<state\b.*?</state>", txt, flags=re.S)
+    if state_m:
+        slm = re.search(
+            rf"<model\s+name=['\"]{re.escape(mname)}['\"]>.*?<link[^>]*>.*?<pose[^>]*>([^<]+)</pose>",
+            state_m.group(0),
+            flags=re.S,
+        )
+        if slm:
+            state_offset = np.array([float(v) for v in slm.group(1).split()[:3]], dtype=np.float64)
+        else:
+            sm = re.search(
+                rf"<model\s+name=['\"]{re.escape(mname)}['\"]>.*?<pose[^>]*>([^<]+)</pose>",
+                state_m.group(0),
+                flags=re.S,
+            )
+            if sm:
+                state_offset = np.array([float(v) for v in sm.group(1).split()[:3]], dtype=np.float64)
+
+    txt_ns = re.sub(r"<state\b.*?</state>", "", txt, flags=re.S)
+    m = re.search(rf"<model\s+name=['\"]{re.escape(mname)}['\"]>(.*?)</model>", txt_ns, flags=re.S)
+    if not m:
+        return np.zeros((0, 2), dtype=np.float64)
+    body = m.group(1)
+    uri_m = re.search(r"<uri>model://([^<]+)</uri>", body)
+    if not uri_m:
+        return np.zeros((0, 2), dtype=np.float64)
+    scale_m = re.search(r"<scale>([^<]+)</scale>", body)
+    scale = (
+        np.array([float(v) for v in scale_m.group(1).split()[:3]], dtype=np.float64)
+        if scale_m
+        else np.ones(3, dtype=np.float64)
+    )
+    mesh_path = _find_gazebo_model_file(ws_root, uri_m.group(1))
+    if mesh_path is None or mesh_path.suffix.lower() != ".dae":
+        return np.zeros((0, 2), dtype=np.float64)
+
+    try:
+        root = ET.parse(mesh_path).getroot()
+    except Exception:
+        return np.zeros((0, 2), dtype=np.float64)
+
+    verts = []
+    for elem in root.iter():
+        if elem.tag.endswith("float_array") and "positions" in elem.attrib.get("id", "").lower():
+            vals = np.fromstring(elem.text or "", sep=" ", dtype=np.float64)
+            if vals.size >= 3 and vals.size % 3 == 0:
+                verts.append(vals.reshape(-1, 3))
+    if not verts:
+        return np.zeros((0, 2), dtype=np.float64)
+
+    pts = np.concatenate(verts, axis=0) * scale[None, :] + state_offset[None, :]
+    xmin, xmax, ymin, ymax = bounds_xy
+    in_bounds = (pts[:, 0] >= xmin) & (pts[:, 0] <= xmax) & (pts[:, 1] >= ymin) & (pts[:, 1] <= ymax)
+    pts = pts[in_bounds]
+    if len(pts) == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+
+    exposed: List[Tuple[float, float]] = []
+    for p in pts:
+        hs = sample_height_and_slope(
+            float(p[0]),
+            float(p[1]),
+            grid_z=grid_z,
+            grid_meta=grid_meta,
+            mesh_pts=None,
+            default_z=0.0,
+        )
+        if hs is not None and p[2] >= hs[0] - 0.025:
+            exposed.append((float(p[0]), float(p[1])))
+    return np.asarray(exposed, dtype=np.float64) if exposed else np.zeros((0, 2), dtype=np.float64)
+
+
 def parse_dae_terrain_vertices(
     ws_root: Path, world_path: Path, model_names: Sequence[str]
 ) -> Optional[np.ndarray]:
@@ -263,10 +396,10 @@ def sample_height_and_slope(
 
 
 def assign_spatial_split(x: float, y: float, bounds_xy: Tuple[float, float, float, float]) -> str:
-    """Deterministically assign train/val/test by spatial X-band so views never leak.
+    """Deterministically assign train/val/test by non-overlapping camera X bands.
 
     Partitions the world along the X axis into spatially disjoint bands:
-      - ``test``:  last 15% of X range (with 1.5 m buffer discarded during sampling if desired)
+      - ``test``:  last 15% of X range
       - ``val``:   preceding 15% of X range
       - ``train``: remaining 70% of X range
     """
@@ -285,16 +418,23 @@ def generate_camera_poses(
     *,
     num_poses: int = 120,
     seed: int = 42,
-    camera_height_range: Tuple[float, float] = (0.28, 0.42),
+    camera_height_range: Tuple[float, float] = (0.102, 0.102),
     min_obstacle_clearance_m: float = 0.85,
 ) -> List[CameraPose]:
-    """Generate diverse, collision-free, spatially-split 6-DoF camera poses."""
+    """Generate diverse, collision-free, spatially-split 6-DoF camera poses.
+
+    Samples at the exact ``ugv_pro_audio`` ``3d_camera_link`` height (~10.2 cm
+    above ground by default) combining feature-targeted viewpoints (trails/roads,
+    ``altaniv`` tall grass, shoreline water, all 5 lake mud patches, bushes,
+    rocks, trees, park furniture) with uniform off-road ground exploration.
+    """
     if world_name not in WORLD_CONFIGS:
         raise ValueError(f"Unknown world '{world_name}'. Expected one of {sorted(WORLD_CONFIGS)}")
     cfg = WORLD_CONFIGS[world_name]
     rng = np.random.default_rng(seed)
 
     grid_z, grid_meta, obstacles = load_terrain_height_grid(ws_root, world_name)
+    features = _load_world_scene_features(ws_root, world_name)
     mesh_pts = None
     if grid_z is None:
         rgb_world, _ = resolve_world_files(ws_root, world_name)
@@ -303,21 +443,24 @@ def generate_camera_poses(
         )
 
     xmin, xmax, ymin, ymax = cfg.bounds_xy
-    poses: List[CameraPose] = []
-    attempts = 0
-    max_attempts = max(num_poses * 40, 2000)
+    x_span = xmax - xmin
+    val_edge = xmin + 0.70 * x_span
+    test_edge = xmin + 0.85 * x_span
 
-    while len(poses) < num_poses and attempts < max_attempts:
-        attempts += 1
-        x = float(rng.uniform(xmin, xmax))
-        y = float(rng.uniform(ymin, ymax))
-
+    def _validate_and_build(
+        x: float,
+        y: float,
+        yaw: float,
+        tag: str,
+        *,
+        pitch_offset_range: Tuple[float, float] = (-4.0, 10.0),
+        clearance_scale: float = 1.0,
+    ) -> Optional[CameraPose]:
+        if not (xmin <= x <= xmax and ymin <= y <= ymax):
+            return None
         # Leave a 1.0 m spatial buffer around split boundaries (0.70 and 0.85 of X)
-        x_span = xmax - xmin
-        val_edge = xmin + 0.70 * x_span
-        test_edge = xmin + 0.85 * x_span
         if abs(x - val_edge) < 1.0 or abs(x - test_edge) < 1.0:
-            continue
+            return None
 
         hs = sample_height_and_slope(
             x,
@@ -328,53 +471,280 @@ def generate_camera_poses(
             default_z=cfg.default_ground_z,
         )
         if hs is None:
-            continue
+            return None
         z_ground, dz_dx, dz_dy = hs
 
         # Keep camera above water surface in lake world
-        if cfg.water_level_z is not None and z_ground < cfg.water_level_z + 0.15:
-            continue
+        if cfg.water_level_z is not None and z_ground < cfg.water_level_z + 0.14:
+            return None
 
-        # Reject extreme cliff slopes (>28 deg)
+        # Reject extreme cliff slopes (>30 deg)
         slope_mag = math.hypot(dz_dx, dz_dy)
-        if slope_mag > math.tan(math.radians(28.0)):
-            continue
+        if slope_mag > math.tan(math.radians(30.0)):
+            return None
 
         # Reject poses inside rigid obstacle footprints
         if obstacles is not None and len(obstacles) > 0:
             dx_o = obstacles[:, 0] - x
             dy_o = obstacles[:, 1] - y
             radii = obstacles[:, 2] if obstacles.shape[1] >= 3 else np.full(len(obstacles), 0.5)
-            if np.any(np.hypot(dx_o, dy_o) < (radii + min_obstacle_clearance_m)):
-                continue
+            if np.any(np.hypot(dx_o, dy_o) < (radii + min_obstacle_clearance_m * clearance_scale)):
+                return None
 
-        yaw = float(rng.uniform(-math.pi, math.pi))
-        # Align camera base pitch/roll roughly with terrain slope + realistic UGV suspension jitter
+        # Align camera base pitch/roll with terrain slope + realistic UGV pitch/roll jitter
         slope_forward = dz_dx * math.cos(yaw) + dz_dy * math.sin(yaw)
         slope_left = -dz_dx * math.sin(yaw) + dz_dy * math.cos(yaw)
         base_pitch = -math.atan(slope_forward)
         base_roll = math.atan(slope_left)
 
-        pitch = float(np.clip(base_pitch + rng.uniform(math.radians(-6.0), math.radians(12.0)), -0.35, 0.45))
+        pitch = float(
+            np.clip(
+                base_pitch + rng.uniform(math.radians(pitch_offset_range[0]), math.radians(pitch_offset_range[1])),
+                -0.35,
+                0.45,
+            )
+        )
         roll = float(np.clip(base_roll + rng.uniform(math.radians(-3.0), math.radians(3.0)), -0.25, 0.25))
         cam_h = float(rng.uniform(camera_height_range[0], camera_height_range[1]))
         split = assign_spatial_split(x, y, cfg.bounds_xy)
+        return CameraPose(
+            pose_id=0,
+            world=world_name,
+            x=round(x, 4),
+            y=round(y, 4),
+            z=round(z_ground + cam_h, 4),
+            roll=round(roll, 4),
+            pitch=round(pitch, 4),
+            yaw=round(math.atan2(math.sin(yaw), math.cos(yaw)), 4),
+            split=split,
+            tag=tag,
+        )
 
-        poses.append(
-            CameraPose(
-                pose_id=len(poses),
-                world=world_name,
-                x=round(x, 4),
-                y=round(y, 4),
-                z=round(z_ground + cam_h, 4),
-                roll=round(roll, 4),
-                pitch=round(pitch, 4),
-                yaw=round(yaw, 4),
-                split=split,
+    def _sample_looking_at_targets(
+        targets_xy: np.ndarray,
+        quota: int,
+        tag: str,
+        *,
+        dist_range: Tuple[float, float] = (1.5, 4.5),
+        yaw_jitter_deg: float = 20.0,
+        pitch_offset_range: Tuple[float, float] = (-2.0, 11.0),
+        clearance_scale: float = 1.0,
+    ) -> List[CameraPose]:
+        if quota <= 0 or len(targets_xy) == 0:
+            return []
+        collected: List[CameraPose] = []
+        tries = 0
+        max_tries = max(quota * 30, 300)
+        while len(collected) < quota and tries < max_tries:
+            tries += 1
+            tx, ty = targets_xy[int(rng.integers(0, len(targets_xy)))]
+            dist = float(rng.uniform(dist_range[0], dist_range[1]))
+            ang = float(rng.uniform(-math.pi, math.pi))
+            cx = float(tx + dist * math.cos(ang))
+            cy = float(ty + dist * math.sin(ang))
+            look_yaw = math.atan2(ty - cy, tx - cx) + float(
+                rng.uniform(-math.radians(yaw_jitter_deg), math.radians(yaw_jitter_deg))
+            )
+            p = _validate_and_build(
+                cx,
+                cy,
+                look_yaw,
+                tag,
+                pitch_offset_range=pitch_offset_range,
+                clearance_scale=clearance_scale,
+            )
+            if p is not None:
+                collected.append(p)
+        return collected
+
+    poses: List[CameraPose] = []
+
+    # --- 1. Feature-targeted quotas (strictly within world bounds & spatial splits) ---
+    road_pts = _extract_exposed_road_points(
+        ws_root, world_name, grid_z=grid_z, grid_meta=grid_meta, bounds_xy=cfg.bounds_xy
+    )
+    grass_arr = features.get("grass")
+    grass_xy = grass_arr[:, :2] if (grass_arr is not None and len(grass_arr) > 0) else np.zeros((0, 2))
+    bushes_arr = features.get("bushes")
+    bushes_xy = bushes_arr[:, :2] if (bushes_arr is not None and len(bushes_arr) > 0) else np.zeros((0, 2))
+    obs_xy = obstacles[:, :2] if (obstacles is not None and len(obstacles) > 0) else np.zeros((0, 2))
+
+    # 1a. Road / trail viewpoints (forest camino, hill switchback path, park walkways)
+    if len(road_pts) > 0:
+        road_quota = int(round(num_poses * (0.30 if world_name == "hill" else 0.24)))
+        # Ensure val/test road segments also get represented proportionally
+        road_tries = 0
+        road_collected = 0
+        while road_collected < road_quota and road_tries < max(road_quota * 25, 400):
+            road_tries += 1
+            i0 = int(rng.integers(0, len(road_pts)))
+            rx, ry = float(road_pts[i0, 0]), float(road_pts[i0, 1])
+            # Pick a nearby road vertex 2..6 m away to align yaw along the trail/switchback
+            d2 = (road_pts[:, 0] - rx) ** 2 + (road_pts[:, 1] - ry) ** 2
+            neigh = np.where((d2 >= 4.0) & (d2 <= 36.0))[0]
+            if len(neigh) > 0:
+                j = int(neigh[int(rng.integers(0, len(neigh)))])
+                yaw = math.atan2(float(road_pts[j, 1]) - ry, float(road_pts[j, 0]) - rx)
+                yaw += float(rng.uniform(math.radians(-28.0), math.radians(28.0)))
+            else:
+                yaw = float(rng.uniform(-math.pi, math.pi))
+            # Slight lateral jitter so camera sees both trail center and trail-to-ground boundaries
+            cx = rx + float(rng.uniform(-1.0, 1.0))
+            cy = ry + float(rng.uniform(-1.0, 1.0))
+            p = _validate_and_build(cx, cy, yaw, tag="road_trail", pitch_offset_range=(-2.0, 11.0))
+            if p is not None:
+                poses.append(p)
+                road_collected += 1
+
+    # 1b. Lake-specific mud patches (ALL 5 patches!) and shoreline water views
+    if world_name == "lake":
+        mud_polys = features.get("mud_polygons")
+        if mud_polys is not None and len(mud_polys) > 0:
+            mud_quota = int(round(num_poses * 0.25))
+            per_patch = max(2, mud_quota // len(mud_polys))
+            for idx_m in range(len(mud_polys)):
+                poly = mud_polys[idx_m]  # (32, 2)
+                center = poly.mean(axis=0, keepdims=True)
+                # Mix patch center and perimeter vertices as look targets
+                targets = np.vstack([center, poly[::4]])
+                poses.extend(
+                    _sample_looking_at_targets(
+                        targets,
+                        per_patch,
+                        tag=f"mud_patch_{idx_m + 1}",
+                        dist_range=(1.4, 5.2),
+                        yaw_jitter_deg=18.0,
+                        pitch_offset_range=(1.0, 12.0),
+                        clearance_scale=0.85,
+                    )
+                )
+
+        wmask = features.get("water_mask")
+        if wmask is not None and grid_meta is not None:
+            water_quota = int(round(num_poses * 0.22))
+            x0, y0, dx, dy = [float(v) for v in grid_meta[:4]]
+            wy_i, wx_i = np.where(wmask > 0)
+            if len(wx_i) > 0:
+                water_xy = np.column_stack([x0 + wx_i * dx, y0 + wy_i * dy])
+                # Restrict water targets to cells near our sampling box so shoreline looks are natural
+                near_box = (
+                    (water_xy[:, 0] >= xmin - 6.0)
+                    & (water_xy[:, 0] <= xmax + 6.0)
+                    & (water_xy[:, 1] >= ymin - 6.0)
+                    & (water_xy[:, 1] <= ymax + 6.0)
+                )
+                water_xy = water_xy[near_box]
+                # Sample shoreline views across near-edge (1.5-3.5m), mid-range (3.5-7m), oblique
+                if len(water_xy) > 0:
+                    # Also ensure val/test X-band shoreline gets explicit views
+                    val_water = water_xy[water_xy[:, 0] >= val_edge - 2.0]
+                    if len(val_water) > 0:
+                        poses.extend(
+                            _sample_looking_at_targets(
+                                val_water,
+                                max(4, water_quota // 3),
+                                tag="shoreline_water_val",
+                                dist_range=(1.6, 7.0),
+                                yaw_jitter_deg=25.0,
+                                pitch_offset_range=(-1.0, 10.0),
+                            )
+                        )
+                    poses.extend(
+                        _sample_looking_at_targets(
+                            water_xy,
+                            water_quota - max(4, water_quota // 3) if len(val_water) > 0 else water_quota,
+                            tag="shoreline_water",
+                            dist_range=(1.6, 7.5),
+                            yaw_jitter_deg=30.0,
+                            pitch_offset_range=(-1.0, 10.0),
+                        )
+                    )
+
+    # 1c. Tall grass (altaniv) close-ups & mid-views (critical for compliant_vegetation class 3!)
+    if len(grass_xy) > 0:
+        grass_frac = 0.20 if world_name in ("forest", "hill") else 0.14
+        grass_quota = int(round(num_poses * grass_frac))
+        # Ensure val/test grass tufts also get explicit views so val mIoU on class 3 is well-supported
+        val_grass = grass_xy[grass_xy[:, 0] >= val_edge - 1.5]
+        if len(val_grass) > 0 and grass_quota >= 6:
+            v_q = max(3, grass_quota // 4)
+            poses.extend(
+                _sample_looking_at_targets(
+                    val_grass,
+                    v_q,
+                    tag="tall_grass_val",
+                    dist_range=(1.0, 3.6),
+                    yaw_jitter_deg=18.0,
+                    pitch_offset_range=(-2.0, 10.0),
+                    clearance_scale=0.85,
+                )
+            )
+            grass_quota -= v_q
+        poses.extend(
+            _sample_looking_at_targets(
+                grass_xy,
+                grass_quota,
+                tag="tall_grass",
+                dist_range=(1.0, 3.8),
+                yaw_jitter_deg=20.0,
+                pitch_offset_range=(-2.0, 10.0),
+                clearance_scale=0.85,
             )
         )
 
-    return poses
+    # 1d. Rigid obstacles / park furniture / rocks / bushes close-ups
+    obs_targets = (
+        np.vstack([obs_xy, bushes_xy])
+        if (len(obs_xy) > 0 and len(bushes_xy) > 0)
+        else (obs_xy if len(obs_xy) > 0 else bushes_xy)
+    )
+    if len(obs_targets) > 0:
+        obs_quota = int(round(num_poses * (0.20 if world_name == "park" else 0.12)))
+        poses.extend(
+            _sample_looking_at_targets(
+                obs_targets,
+                obs_quota,
+                tag="obstacle_closeup",
+                dist_range=(1.8, 4.8),
+                yaw_jitter_deg=22.0,
+                pitch_offset_range=(-4.0, 8.0),
+            )
+        )
+
+    # Trim if targeted sampling slightly overshot num_poses * 0.65 so uniform poses always remain
+    max_targeted = int(round(num_poses * 0.68))
+    if len(poses) > max_targeted:
+        keep_idx = sorted(rng.choice(len(poses), size=max_targeted, replace=False).tolist())
+        poses = [poses[i] for i in keep_idx]
+
+    # --- 2. Fill remaining quota with uniform random off-road ground poses ---
+    attempts = 0
+    max_attempts = max(num_poses * 40, 2000)
+    while len(poses) < num_poses and attempts < max_attempts:
+        attempts += 1
+        x = float(rng.uniform(xmin, xmax))
+        y = float(rng.uniform(ymin, ymax))
+        yaw = float(rng.uniform(-math.pi, math.pi))
+        p = _validate_and_build(x, y, yaw, tag="random_ground", pitch_offset_range=(-5.0, 10.0))
+        if p is not None:
+            poses.append(p)
+
+    # Assign sequential pose IDs
+    return [
+        CameraPose(
+            pose_id=idx,
+            world=p.world,
+            x=p.x,
+            y=p.y,
+            z=p.z,
+            roll=p.roll,
+            pitch=p.pitch,
+            yaw=p.yaw,
+            split=p.split,
+            tag=p.tag,
+        )
+        for idx, p in enumerate(poses[:num_poses])
+    ]
 
 
 def build_camera_rig_sdf(
@@ -431,6 +801,8 @@ def build_camera_rig_sdf(
               <remapping>~/depth/image_raw:={CAMERA_DEPTH_TOPIC}</remapping>
             </ros>
             <camera_name>semantic_cam</camera_name>
+            <min_depth>{UGV_CAMERA_CLIP_NEAR}</min_depth>
+            <max_depth>{UGV_CAMERA_CLIP_FAR}</max_depth>
             <frame_name>3d_camera_link</frame_name>
           </plugin>
         </sensor>
@@ -478,6 +850,27 @@ def build_patched_world_xml(
             idx = text.rindex("</world>")
             text = text[:idx] + "\n    " + clean_scene + "\n" + text[idx:]
 
+        # Fix hill_tagged.world switchback road: model 'path' (path_traversable.dae)
+        # shipped with green emissive (0 1 0 1) identical to hill_traversable.dae.
+        # Recolor it to camino brown (0.298 0.2235 0.188 1) -> smooth_trail (class 1)
+        # in our temporary tagged world copy so the model distinguishes road vs hillside!
+        def _recolor_hill_path(match: re.Match[str]) -> str:
+            block = match.group(0)
+            if "path_traversable.dae" not in block:
+                return block
+            return re.sub(
+                r"<emissive>\s*0(?:\.0+)?\s+1(?:\.0+)?\s+0(?:\.0+)?\s+1(?:\.0+)?\s*</emissive>",
+                "<emissive>0.298 0.2235 0.188 1</emissive>",
+                block,
+            )
+
+        text = re.sub(
+            r"<model\s+name=['\"]path['\"]>.*?</model>",
+            _recolor_hill_path,
+            text,
+            flags=re.S,
+        )
+
     cam_sdf = build_camera_rig_sdf(width=width, height=height, with_noise=(not is_tagged))
     idx = text.rindex("</world>")
     text = text[:idx] + cam_sdf + "\n  " + text[idx:]
@@ -507,8 +900,9 @@ def _capture_pass_in_gazebo(
     *,
     ws_root: Path,
     out_depth_dir: Optional[Path] = None,
-    settle_sim_sec: float = 0.25,
+    settle_sim_sec: float = 0.10,
     frame_timeout_sec: float = 15.0,
+    pass_label: str = "pass",
 ) -> List[Path]:
     """Launch headless ``gzserver``, teleport camera through ``poses``, and save PNGs."""
     # Deferred ROS 2 imports so offline unit tests & --dry-run work in .venv_ml without rclpy
@@ -540,8 +934,8 @@ def _capture_pass_in_gazebo(
         gz_cmd,
         env=env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        preexec_fn=os.setsid,
+        stderr=subprocess.DEVNULL,  # Gazebo logs to ~/.gazebo/server-PORT/default.log.
+        start_new_session=True,
     )
 
     saved_paths: List[Path] = []
@@ -612,7 +1006,7 @@ def _capture_pass_in_gazebo(
 
     node = _CollectorNode()
     try:
-        if not node.set_state_cli.wait_for_service(timeout_sec=60.0):
+        if not node.set_state_cli.wait_for_service(timeout_sec=120.0):
             raise RuntimeError("Timed out waiting for /set_entity_state in gzserver.")
         t0 = time.monotonic()
         while node.latest_img is None and (time.monotonic() - t0) < 60.0:
@@ -620,7 +1014,8 @@ def _capture_pass_in_gazebo(
         if node.latest_img is None:
             raise RuntimeError(f"Timed out waiting for initial image on {CAMERA_TOPIC}.")
 
-        for pose in poses:
+        t_pass0 = time.monotonic()
+        for idx_p, pose in enumerate(poses, start=1):
             node.teleport(pose)
             target_stamp = node.now_s() + settle_sim_sec
             node.latest_img = None
@@ -633,14 +1028,21 @@ def _capture_pass_in_gazebo(
                     node.latest_depth is not None and node.latest_depth[0] >= target_stamp
                 )
                 if img_ok and depth_ok:
-                    break
-            if node.latest_img is None:
-                raise RuntimeError(f"No camera frame received for pose {pose.pose_id}")
+                    if out_depth_dir is None or node.latest_depth[0] == node.latest_img[0]:
+                        break
+            else:
+                raise RuntimeError(f"No fresh synchronized camera frame for pose {pose.pose_id}")
             out_path = out_images_dir / f"pose_{pose.pose_id:04d}.png"
             Image.fromarray(node.latest_img[1]).save(out_path)
             if out_depth_dir is not None and node.latest_depth is not None:
                 np.save(out_depth_dir / f"pose_{pose.pose_id:04d}.npy", node.latest_depth[1])
             saved_paths.append(out_path)
+            if idx_p % 25 == 0 or idx_p == len(poses):
+                print(
+                    f"  [{pass_label}] captured {idx_p}/{len(poses)} frames "
+                    f"({time.monotonic() - t_pass0:.1f}s)",
+                    flush=True,
+                )
     finally:
         node.destroy_node()
         rclpy.shutdown()
@@ -650,6 +1052,7 @@ def _capture_pass_in_gazebo(
         except Exception:  # noqa: BLE001
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                proc.wait(timeout=5.0)
             except Exception:  # noqa: BLE001
                 pass
         Path(tmp_world_path).unlink(missing_ok=True)
@@ -705,28 +1108,48 @@ def collect_world_pairs(
     mask_dir.mkdir(parents=True, exist_ok=True)
     vis_dir.mkdir(parents=True, exist_ok=True)
 
-    _capture_pass_in_gazebo(rgb_xml, poses, rgb_dir, ws_root=ws_root)
+    _capture_pass_in_gazebo(
+        rgb_xml, poses, rgb_dir, ws_root=ws_root, pass_label=f"{world_name}/rgb"
+    )
     tagged_paths = _capture_pass_in_gazebo(
-        tagged_xml, poses, tagged_dir, ws_root=ws_root, out_depth_dir=depth_dir
+        tagged_xml,
+        poses,
+        tagged_dir,
+        ws_root=ws_root,
+        out_depth_dir=depth_dir,
+        pass_label=f"{world_name}/tagged",
     )
 
-    cfg = WORLD_CONFIGS[world_name]
-    for tp in tagged_paths:
-        tagged_arr = np.asarray(Image.open(tp).convert("RGB"), dtype=np.uint8)
-        depth_p = depth_dir / f"{tp.stem}.npy"
-        depth_arr = np.load(depth_p) if depth_p.is_file() else None
-        mask = gazebo_rgb_to_unified(
-            tagged_arr,
-            depth_m=depth_arr,
-            sky_rgb=GAZEBO_CUSTOM_SKY_RGB,
-            black_is_obstacle=cfg.black_is_obstacle,
-        )
-        Image.fromarray(mask, mode="L").save(mask_dir / tp.name)
-        Image.fromarray(colorize_mask(mask), mode="RGB").save(vis_dir / tp.name)
-
+    write_masks(world_name, tagged_paths, mask_dir, vis_dir)
     summary["captured_pairs"] = len(tagged_paths)
     return summary
 
+
+def write_masks(world_name: str, tagged_paths: Sequence[Path], mask_dir: Path, vis_dir: Path) -> None:
+    """Decode a captured tagged pass without rerunning Gazebo."""
+    cfg = WORLD_CONFIGS[world_name]
+    # Antialiasing red and yellow obstacles can produce orange, even
+    # where the world has no mud. Reject classes absent from its palette.
+    allowed = [spec.unified_id for spec in GAZEBO_EMISSIVE_SPECS if world_name in spec.worlds]
+    for tp in tagged_paths:
+        tagged_arr = np.asarray(Image.open(tp).convert("RGB"), dtype=np.uint8)
+        # The custom cyan background identifies sky unambiguously. Gazebo
+        # reports -inf for close ground below the driver's depth cutoff.
+        # Preserve those visible labels and retain raw depth separately.
+        # Only a few distinct emissive colors appear in a frame. Classify
+        # each color once instead of allocating a pixels × palette tensor.
+        colors = tagged_arr.reshape(-1, 3).astype(np.uint32)
+        keys = (colors[:, 0] << 16) | (colors[:, 1] << 8) | colors[:, 2]
+        _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+        labels = gazebo_rgb_to_unified(
+            tagged_arr.reshape(-1, 3)[first, None, :],
+            sky_rgb=GAZEBO_CUSTOM_SKY_RGB,
+            black_is_obstacle=cfg.black_is_obstacle,
+        )
+        labels[~np.isin(labels, allowed)] = 0
+        mask = labels.ravel()[inverse].reshape(tagged_arr.shape[:2])
+        Image.fromarray(mask).save(mask_dir / tp.name)
+        Image.fromarray(colorize_mask(mask)).save(vis_dir / tp.name)
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     default_ws = Path(__file__).resolve().parents[3]

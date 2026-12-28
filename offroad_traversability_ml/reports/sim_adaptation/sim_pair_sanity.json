@@ -1,0 +1,125 @@
+{
+  "dataset_root": "/root/ugv_ws/datasets/gazebo_sim",
+  "splits": {
+    "train": {
+      "images": 564,
+      "world_counts": {
+        "forest": 145,
+        "hill": 156,
+        "park": 143,
+        "lake": 120
+      },
+      "class_pixels": {
+        "sky_void": 44144253,
+        "smooth_trail": 22201786,
+        "traversable_ground": 77607203,
+        "compliant_vegetation": 7136038,
+        "high_resistance": 90696,
+        "water_hazard": 504668,
+        "rigid_obstacle": 21576156
+      }
+    },
+    "val": {
+      "images": 111,
+      "world_counts": {
+        "forest": 20,
+        "hill": 28,
+        "park": 26,
+        "lake": 37
+      },
+      "class_pixels": {
+        "sky_void": 10510207,
+        "smooth_trail": 2528939,
+        "traversable_ground": 15863819,
+        "compliant_vegetation": 1793079,
+        "high_resistance": 42374,
+        "water_hazard": 214822,
+        "rigid_obstacle": 3145960
+      }
+    },
+    "test": {
+      "images": 125,
+      "world_counts": {
+        "forest": 35,
+        "hill": 16,
+        "park": 31,
+        "lake": 43
+      },
+      "class_pixels": {
+        "sky_void": 11351472,
+        "smooth_trail": 2697689,
+        "traversable_ground": 19270979,
+        "compliant_vegetation": 1284316,
+        "high_resistance": 10926,
+        "water_hazard": 251156,
+        "rigid_obstacle": 3533462
+      }
+    }
+  },
+  "worlds": {
+    "forest": {
+      "splits": {
+        "train": 145,
+        "val": 20,
+        "test": 35
+      },
+      "class_pixels": {
+        "sky_void": 14934832,
+        "smooth_trail": 9058899,
+        "traversable_ground": 24338300,
+        "compliant_vegetation": 2621865,
+        "high_resistance": 0,
+        "water_hazard": 0,
+        "rigid_obstacle": 10486104
+      }
+    },
+    "hill": {
+      "splits": {
+        "train": 156,
+        "val": 28,
+        "test": 16
+      },
+      "class_pixels": {
+        "sky_void": 9659304,
+        "smooth_trail": 13581740,
+        "traversable_ground": 25759050,
+        "compliant_vegetation": 4386353,
+        "high_resistance": 0,
+        "water_hazard": 0,
+        "rigid_obstacle": 8053553
+      }
+    },
+    "park": {
+      "splits": {
+        "train": 143,
+        "val": 26,
+        "test": 31
+      },
+      "class_pixels": {
+        "sky_void": 21914049,
+        "smooth_trail": 4787775,
+        "traversable_ground": 29306509,
+        "compliant_vegetation": 0,
+        "high_resistance": 0,
+        "water_hazard": 0,
+        "rigid_obstacle": 5431667
+      }
+    },
+    "lake": {
+      "splits": {
+        "train": 120,
+        "val": 37,
+        "test": 43
+      },
+      "class_pixels": {
+        "sky_void": 19497747,
+        "smooth_trail": 0,
+        "traversable_ground": 33338142,
+        "compliant_vegetation": 3205215,
+        "high_resistance": 143996,
+        "water_hazard": 970646,
+        "rigid_obstacle": 4284254
+      }
+    }
+  }
+}
